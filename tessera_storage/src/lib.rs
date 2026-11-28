@@ -383,6 +383,22 @@ pub struct DownloadOptions {
     /// different shard in the same slab. See [`ShardFailure`] for why this
     /// is the only place such events are observable at all.
     pub shard_failed: Option<ShardFailureCallback>,
+
+    /// When `true`, a chunk whose slab cannot reach its minimum shard count
+    /// does not abort the whole download. Instead [`SlabFailure`] fires (if
+    /// set) and the chunk is filled with zero bytes so the stream keeps
+    /// going to the next chunk/slab. Byte-length accounting stays correct;
+    /// the zero-filled ranges are **not real data** -- this is strictly an
+    /// observability mode for measuring how much of a file is affected
+    /// under real load, never for retrieving usable content. Defaults to
+    /// `false` (today's existing fail-fast behavior, unchanged).
+    pub continue_on_slab_failure: bool,
+
+    /// Optional callback fired once per chunk whose slab failed to reach
+    /// its minimum shard count, when [`DownloadOptions::continue_on_slab_failure`]
+    /// is set. A slab split across multiple chunks may fire more than once
+    /// for the same `slab_index`.
+    pub slab_failed: Option<SlabFailureCallback>,
 }
 
 impl DownloadOptions {
@@ -424,7 +440,48 @@ impl DownloadOptions {
         self.shard_failed = Some(Arc::new(callback));
         self
     }
+
+    /// Sets [`DownloadOptions::continue_on_slab_failure`].
+    pub fn with_continue_on_slab_failure(mut self, v: bool) -> Self {
+        self.continue_on_slab_failure = v;
+        self
+    }
+
+    /// Configures a callback to receive every chunk-level slab failure when
+    /// `continue_on_slab_failure` is set. See [`SlabFailure`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn on_slab_failed<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(SlabFailure) + 'static,
+    {
+        self.slab_failed = Some(Arc::new(callback));
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_slab_failed<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(SlabFailure) + Send + Sync + 'static,
+    {
+        self.slab_failed = Some(Arc::new(callback));
+        self
+    }
 }
+
+/// One chunk's worth of a slab that could not reach its minimum shard count,
+/// reported only when [`DownloadOptions::continue_on_slab_failure`] is set.
+/// See that field's docs for what "continuing" means (zero-filled, not real
+/// data).
+#[derive(Clone, Debug)]
+pub struct SlabFailure {
+    pub slab_index: usize,
+    pub error: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub type SlabFailureCallback = Arc<dyn Fn(SlabFailure)>;
+#[cfg(not(target_arch = "wasm32"))]
+pub type SlabFailureCallback = Arc<dyn Fn(SlabFailure) + Send + Sync>;
 
 /// Options for configuring an upload.
 #[derive(Clone)]

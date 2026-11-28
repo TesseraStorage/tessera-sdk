@@ -14,7 +14,7 @@ use crate::slabs::SlabVersion::{V0, V1};
 use crate::time::{Duration, Elapsed, Instant, sleep};
 use crate::{
     AppKey, DownloadOptions, Hash256, Object, Sector, ShardFailure, ShardFailureCallback,
-    ShardProgress, ShardProgressCallback, Slab,
+    ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
 };
 use bytes::{Buf, Bytes};
 use log::debug;
@@ -538,6 +538,8 @@ pub struct Download {
 
     shard_downloaded: Option<ShardProgressCallback>,
     shard_failed: Option<ShardFailureCallback>,
+    continue_on_slab_failure: bool,
+    slab_failed: Option<SlabFailureCallback>,
 
     // Set by `notify_on_complete` when an agent hook is attached.
     pub(crate) completion: Option<Completion>,
@@ -658,6 +660,9 @@ impl Download {
         let account_key = self.account_key.clone();
         let shard_progress_callback = self.shard_downloaded.clone();
         let shard_failed_callback = self.shard_failed.clone();
+        let continue_on_slab_failure = self.continue_on_slab_failure;
+        let slab_failed_callback = self.slab_failed.clone();
+        let slab_index = chunk_slab.index;
         // Build the SlabRecovery synchronously so prioritization and top-K
         // inflight reservations land before this method returns; each
         // successive spawn must see the previous chunk's reservations to
@@ -683,16 +688,38 @@ impl Download {
         );
         self.queue
             .push_back(AbortOnDropHandle::new(maybe_spawn!(async move {
-                let recovery = recovery?;
-                let mut buf = Vec::with_capacity(len);
-                recovery
-                    .recover_shards(shard_progress_callback, shard_failed_callback)
-                    .await?
-                    .decode()?
-                    .write(&mut buf)
-                    .await?;
-                cipher.apply_keystream(&mut buf);
-                Ok(buf)
+                let result: Result<Vec<u8>, DownloadError> = async {
+                    let mut buf = Vec::with_capacity(len);
+                    recovery?
+                        .recover_shards(shard_progress_callback, shard_failed_callback)
+                        .await?
+                        .decode()?
+                        .write(&mut buf)
+                        .await?;
+                    cipher.apply_keystream(&mut buf);
+                    Ok(buf)
+                }
+                .await;
+                match result {
+                    Ok(buf) => Ok(buf),
+                    Err(e) if continue_on_slab_failure => {
+                        if let Some(cb) = &slab_failed_callback {
+                            hooks::fire(
+                                "on_slab_failed",
+                                cb,
+                                SlabFailure {
+                                    slab_index,
+                                    error: format!("{e:?}"),
+                                },
+                            );
+                        }
+                        // Zero-filled placeholder so byte-length accounting
+                        // for the stream stays correct. NOT real data --
+                        // this mode is for observing failure extent only.
+                        Ok(vec![0u8; len])
+                    }
+                    Err(e) => Err(e),
+                }
             })));
         true
     }
@@ -786,6 +813,8 @@ impl Download {
             errored: false,
             shard_downloaded: options.shard_downloaded,
             shard_failed: options.shard_failed,
+            continue_on_slab_failure: options.continue_on_slab_failure,
+            slab_failed: options.slab_failed,
             completion: None,
         };
         download.refill();
@@ -1512,6 +1541,113 @@ mod test {
         // min_shards (10) successes still had to come from the 25 healthy
         // hosts -- min_shards is unaffected by which specific hosts failed.
         assert!(min_shards <= 25, "test assumption: 25 healthy hosts remain");
+    }
+
+    #[tokio::test]
+    async fn test_continue_on_slab_failure() {
+        let upload_options = UploadOptions::default();
+        let optimal_data_size = upload_options.optimal_data_size();
+
+        let transport = mock::Client::new();
+        let hosts = Hosts::new(Client::Mock(transport.clone()));
+        hosts.update(
+            (0..90)
+                .map(|_| Host {
+                    public_key: PrivateKey::from_seed(&rand::random()).public_key(),
+                    addresses: vec![NetAddress {
+                        protocol: sia_core::types::v2::Protocol::QUIC,
+                        address: "localhost:1234".to_string(),
+                    }],
+                    country_code: "US".to_string(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    good_for_upload: true,
+                })
+                .collect(),
+            true,
+        );
+        // Two slabs' worth of data.
+        let mut data = BytesMut::zeroed(optimal_data_size * 2);
+        rand::rng().fill_bytes(&mut data);
+        let data = data.freeze();
+        let app_key = Arc::new(AppKey::import(rand::random()));
+
+        let obj = upload_object(
+            hosts.clone(),
+            app_key.clone(),
+            Object::default(),
+            Cursor::new(data.clone()),
+            upload_options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj.slabs().len(), 2, "expected two slabs for this test");
+
+        // Make slab 0 unrecoverable: fail 21 of its 30 sector hosts, leaving
+        // only 9 -- below the 10-shard minimum. Slab 1 is left untouched.
+        let doomed_slab = &obj.slabs()[0];
+        let failing_hosts: Vec<_> = doomed_slab
+            .sectors
+            .iter()
+            .take(21)
+            .map(|s| s.host_key)
+            .collect();
+        transport.set_failing_read_hosts(failing_hosts.iter().copied());
+
+        // Baseline: without continue_on_slab_failure, the download must
+        // still fail outright (today's existing, unchanged behavior).
+        let mut discard = Vec::new();
+        let mut download =
+            Download::new(&obj, hosts.clone(), app_key.clone(), DownloadOptions::default())
+                .unwrap();
+        let err = tokio::io::copy(&mut download, &mut discard).await;
+        assert!(
+            err.is_err(),
+            "default behavior must still fail the whole download on an unrecoverable slab"
+        );
+
+        // With continue_on_slab_failure: the download must complete (right
+        // byte length), slab 0's failure must be reported via on_slab_failed,
+        // and slab 1 -- untouched -- must come back byte-correct.
+        let slab_failures: Arc<std::sync::Mutex<Vec<SlabFailure>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let slab_failures_clone = slab_failures.clone();
+        let opts = DownloadOptions::default()
+            .with_continue_on_slab_failure(true)
+            .on_slab_failed(move |f: SlabFailure| {
+                slab_failures_clone.lock().unwrap().push(f);
+            });
+        let mut recovered = Vec::with_capacity(data.len());
+        let mut download = Download::new(&obj, hosts.clone(), app_key.clone(), opts).unwrap();
+        tokio::io::copy(&mut download, &mut recovered)
+            .await
+            .expect("continue_on_slab_failure must not abort the download");
+
+        assert_eq!(
+            recovered.len(),
+            data.len(),
+            "byte length must still match even with a zero-filled failed slab"
+        );
+
+        let slab_failures = slab_failures.lock().unwrap();
+        assert!(
+            !slab_failures.is_empty(),
+            "expected at least one SlabFailure callback for the doomed slab"
+        );
+        for f in slab_failures.iter() {
+            assert_eq!(f.slab_index, 0, "only slab 0 was made unrecoverable");
+        }
+
+        let slab0_len = doomed_slab.length as usize;
+        assert!(
+            recovered[..slab0_len].iter().all(|&b| b == 0),
+            "doomed slab's bytes must be zero-filled placeholders, not real data"
+        );
+        assert_eq!(
+            &recovered[slab0_len..],
+            &data[slab0_len..],
+            "untouched slab 1 must come back byte-correct despite slab 0's failure"
+        );
     }
 
     /// Uploads one slab to 60 hosts, then seeds fast read samples for the
