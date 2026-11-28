@@ -17,7 +17,7 @@ use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tessera_storage::{
     AppKey, AppMetadata, Builder, DownloadOptions, Hash256, Object, Sdk, ShardFailure,
-    UploadOptions, generate_recovery_phrase,
+    SlabFailure, UploadOptions, generate_recovery_phrase,
 };
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy};
@@ -114,6 +114,17 @@ enum Command {
         /// --shard-failures-report).
         #[arg(long)]
         shard_failures_report: Option<PathBuf>,
+
+        /// Don't abort the whole download when a slab can't reach its
+        /// minimum shard count -- zero-fill that chunk and keep going
+        /// through the rest of the object, so a full file can be walked
+        /// under real stress instead of stopping at the first failure.
+        /// The report's total/failed slab counts become meaningful with
+        /// this set; without it, the run always stops at slab 1 of any
+        /// failure. NOT for retrieving usable content -- failed slabs
+        /// come back as zero bytes, not real data.
+        #[arg(long)]
+        continue_on_slab_failure: bool,
     },
     /// List configured profiles.
     Profiles,
@@ -544,7 +555,9 @@ async fn download_only(
     mut download_options: DownloadOptions,
     output: Option<PathBuf>,
     shard_failures_report: Option<PathBuf>,
+    continue_on_slab_failure: bool,
 ) -> Result<(), Box<dyn Error>> {
+    download_options = download_options.with_continue_on_slab_failure(continue_on_slab_failure);
     let obj = sdk.object(&object_key).await?;
     println!("{:<15}{}", "Size:", format_bytes(obj.size()));
     println!("{:<15}{}", "Encoded:", format_bytes(obj.encoded_size()));
@@ -561,6 +574,7 @@ async fn download_only(
     });
 
     let failures: Arc<Mutex<Vec<(Duration, ShardFailure)>>> = Arc::new(Mutex::new(Vec::new()));
+    let slab_failures: Arc<Mutex<Vec<SlabFailure>>> = Arc::new(Mutex::new(Vec::new()));
     let download_start_marker = Instant::now();
     if shard_failures_report.is_some() {
         let failures_cb = failures.clone();
@@ -570,8 +584,13 @@ async fn download_only(
                 .unwrap()
                 .push((download_start_marker.elapsed(), f));
         });
+        let slab_failures_cb = slab_failures.clone();
+        download_options = download_options.on_slab_failed(move |f: SlabFailure| {
+            slab_failures_cb.lock().unwrap().push(f);
+        });
     }
 
+    let total_slabs = obj.slabs().len();
     let download_progress = progress_bar(obj.size(), "download");
     let start = Instant::now();
     let result = run_download_body(&sdk, &obj, download_options, output).await;
@@ -582,7 +601,13 @@ async fn download_only(
     // this is most valuable exactly when the download fails, since it's the
     // only record of which host(s)/slab/cycle caused it.
     if let Some(path) = &shard_failures_report {
-        if let Err(e) = write_shard_failures_report(path, &failures, download_duration) {
+        if let Err(e) = write_shard_failures_report(
+            path,
+            &failures,
+            &slab_failures,
+            download_duration,
+            total_slabs,
+        ) {
             eprintln!("warning: failed to write shard failures report: {e}");
         } else {
             println!("\nShard failures report written to {}", path.display());
@@ -591,7 +616,7 @@ async fn download_only(
 
     let bytes_written = result?;
 
-    if bytes_written != obj.size() {
+    if !continue_on_slab_failure && bytes_written != obj.size() {
         return Err(format!(
             "downloaded {bytes_written} bytes, expected {} -- treat as a failed run",
             obj.size()
@@ -606,13 +631,21 @@ async fn download_only(
         "Rate:",
         format_bitrate(obj.size(), download_duration)
     );
+    if continue_on_slab_failure {
+        let failed = slab_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.slab_index)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        println!(
+            "  {:<15}{} of {} slabs failed (continue-on-slab-failure mode: failed slabs are zero-filled, not real data)",
+            "Slabs:", failed, total_slabs
+        );
+    }
 
     print_host_summary("Download", &download_hosts);
-
-    if let Some(path) = shard_failures_report {
-        write_shard_failures_report(&path, &failures, download_duration)?;
-        println!("\nShard failures report written to {}", path.display());
-    }
     Ok(())
 }
 
@@ -734,7 +767,14 @@ async fn run_benchmark(
     }
 
     if let Some(path) = shard_failures_report {
-        if let Err(e) = write_shard_failures_report(&path, &failures, download_duration) {
+        let no_slab_failures: Arc<Mutex<Vec<SlabFailure>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Err(e) = write_shard_failures_report(
+            &path,
+            &failures,
+            &no_slab_failures,
+            download_duration,
+            obj.slabs().len(),
+        ) {
             eprintln!("failed to write shard failures report to {path:?}: {e}");
         } else {
             println!("\nShard failures report written to {}", path.display());
@@ -783,12 +823,22 @@ struct ShardFailuresReport {
     /// funding cycle" for this run.
     cycle_buckets: Vec<CycleBucket>,
     events: Vec<ShardFailureEvent>,
+    /// Total slabs in the object (from the object's own manifest), present
+    /// regardless of whether --continue-on-slab-failure was set.
+    total_slabs: usize,
+    /// Slab indices that outright failed to reach their minimum shard
+    /// count (i.e. would have aborted the download without
+    /// --continue-on-slab-failure). Empty unless that flag was set, since
+    /// without it the run stops at the first such slab anyway.
+    failed_slabs: Vec<usize>,
 }
 
 fn write_shard_failures_report(
     path: &std::path::Path,
     failures: &Arc<Mutex<Vec<(Duration, ShardFailure)>>>,
+    slab_failures: &Arc<Mutex<Vec<SlabFailure>>>,
     download_duration: Duration,
+    total_slabs: usize,
 ) -> Result<(), Box<dyn Error>> {
     let failures = failures.lock().unwrap();
 
@@ -839,6 +889,19 @@ fn write_shard_failures_report(
         peak_slab_index,
         cycle_buckets,
         events,
+        total_slabs,
+        failed_slabs: {
+            let mut v: Vec<usize> = slab_failures
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.slab_index)
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            v.sort_unstable();
+            v
+        },
     };
 
     let json = serde_json::to_string_pretty(&report)?;
@@ -915,7 +978,15 @@ mod shard_failures_report_tests {
             "shard_failures_test_{}.json",
             std::process::id()
         ));
-        write_shard_failures_report(&path, &failures, Duration::from_secs(300)).unwrap();
+        let no_slab_failures: Arc<Mutex<Vec<SlabFailure>>> = Arc::new(Mutex::new(Vec::new()));
+        write_shard_failures_report(
+            &path,
+            &failures,
+            &no_slab_failures,
+            Duration::from_secs(300),
+            4,
+        )
+        .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).ok();
         let report: ShardFailuresReportTest = serde_json::from_str(&text).unwrap();
@@ -1024,6 +1095,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             download_max_buffered_chunks,
             output,
             shard_failures_report,
+            continue_on_slab_failure,
         } => {
             let sdk = connect(&cli.profile).await?;
             let object_key = Hash256::from_str(object_key.trim())
@@ -1038,6 +1110,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 download_options,
                 output,
                 shard_failures_report,
+                continue_on_slab_failure,
             )
             .await
         }
