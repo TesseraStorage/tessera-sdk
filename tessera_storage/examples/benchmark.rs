@@ -44,9 +44,10 @@ Each failure is classified as out_of_funds, transport, host_refused_other, \
 or unknown. Only out_of_funds counts toward peak_fund_refusals_per_slab; \
 peak_refusals_per_slab still counts every failure. The file is written \
 even when the download stops early. valid is false when the run was \
-aborted or incomplete, when transport failures are at least 5% of shard \
-attempts, or when fewer than 30 shards were attempted. The process exits \
-non-zero unless valid is true, so a wrapper can refuse to act on the file.";
+aborted or incomplete, when any slab failed, when transport failures are \
+at least 5% of shard attempts, or when attempts are below 10 per slab. \
+The process exits non-zero unless valid is true, so a wrapper can refuse \
+to act on the file.";
 
 #[derive(Parser)]
 #[command(name = "benchmark", about = "Benchmark Sia uploads and downloads")]
@@ -535,10 +536,8 @@ async fn run_download_body(
                     self.0 += buf.len() as u64;
                     Poll::Ready(Ok(buf.len()))
                 }
-                fn poll_flush(
-                    self: Pin<&mut Self>,
-                    _: &mut Context<'_>,
-                ) -> Poll<std::io::Result<()>> {
+                #[rustfmt::skip]
+                fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                     Poll::Ready(Ok(()))
                 }
                 fn poll_shutdown(
@@ -563,6 +562,7 @@ async fn download_only(
     output: Option<PathBuf>,
     shard_failures_report: Option<PathBuf>,
     continue_on_slab_failure: bool,
+    profile: &str,
 ) -> Result<(), Box<dyn Error>> {
     download_options = download_options.with_continue_on_slab_failure(continue_on_slab_failure);
     let obj = sdk.object(&object_key).await?;
@@ -663,6 +663,7 @@ async fn download_only(
                 download_completed,
                 shards_succeeded: shards_succeeded.load(Ordering::Relaxed),
                 object_key: object_key.to_string(),
+                profile: profile.to_string(),
             },
             download_error.as_deref(),
         )?;
@@ -681,6 +682,7 @@ async fn run_benchmark(
     mut download_options: DownloadOptions,
     host_summary: bool,
     shard_failures_report: Option<PathBuf>,
+    profile: &str,
 ) -> Result<(), Box<dyn Error>> {
     let seed: u64 = rand::random();
     let reader = SeededReader::new(seed, size);
@@ -814,6 +816,7 @@ async fn run_benchmark(
                 download_completed: !aborted,
                 shards_succeeded: shards_succeeded.load(Ordering::Relaxed),
                 object_key: obj.id().to_string(),
+                profile: profile.to_string(),
             },
             download_error.as_deref(),
         )?;
@@ -833,9 +836,10 @@ const FUNDING_CYCLE: Duration = Duration::from_secs(120);
 /// an older shape that counted every failure as a refusal.
 const SHARD_FAILURES_SCHEMA_VERSION: u32 = 2;
 
-/// Fewer shard attempts than one full slab (10 data + 20 parity) means the
-/// run never really started.
-const MIN_SHARDS_ATTEMPTED: usize = 30;
+/// Shard reads required per slab before the sample covers the object.
+/// A standard slab needs 10 successes; fewer attempts than `total_slabs`
+/// times this means the run stopped before every slab was tried.
+const MIN_SHARDS_PER_SLAB: usize = 10;
 
 /// Transport failures at or above this percent of attempts mean the run
 /// measured connectivity, not account balances.
@@ -843,6 +847,7 @@ const MAX_TRANSPORT_FAILURE_PERCENT: u8 = 5;
 
 /// Timestamps bound the download itself. `aborted` means the read returned
 /// an error. `download_completed` means every object byte was read.
+/// `profile` is the CLI profile name, never the app key.
 struct ProbeContext {
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
@@ -850,6 +855,25 @@ struct ProbeContext {
     download_completed: bool,
     shards_succeeded: usize,
     object_key: String,
+    profile: String,
+}
+
+fn required_shard_attempts(total_slabs: usize) -> usize {
+    total_slabs.saturating_mul(MIN_SHARDS_PER_SLAB)
+}
+
+/// Commit baked in at build time. Missing or blank means the report omits it.
+fn sdk_commit_from(raw: Option<&str>) -> Option<String> {
+    let commit = raw?.trim();
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit.to_string())
+    }
+}
+
+fn sdk_commit() -> Option<String> {
+    sdk_commit_from(option_env!("TESSERA_SDK_GIT_COMMIT"))
 }
 
 fn rfc3339_utc(t: DateTime<Utc>) -> String {
@@ -867,6 +891,8 @@ fn validity_reasons(
     download_completed: bool,
     attempted: usize,
     transport: usize,
+    failed_slabs: usize,
+    total_slabs: usize,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if aborted {
@@ -875,10 +901,13 @@ fn validity_reasons(
     if !download_completed {
         reasons.push("incomplete".to_string());
     }
+    if failed_slabs > 0 {
+        reasons.push("failed_slabs".to_string());
+    }
     if too_many_transport(transport, attempted) {
         reasons.push("too_many_transport_errors".to_string());
     }
-    if attempted < MIN_SHARDS_ATTEMPTED {
+    if attempted < required_shard_attempts(total_slabs) {
         reasons.push("too_few_shards_attempted".to_string());
     }
     reasons
@@ -931,7 +960,9 @@ struct HostFailureCounts {
 
 #[derive(Serialize, Deserialize)]
 struct ValidityLimits {
+    /// `total_slabs * min_shards_per_slab` for this object.
     min_shards_attempted: usize,
+    min_shards_per_slab: usize,
     max_transport_failure_percent: u8,
 }
 
@@ -965,11 +996,19 @@ struct ShardFailuresReport {
     finished_at: String,
     object_key: String,
     download_completed: bool,
-    /// False when the run was aborted or incomplete, transport failures
-    /// were at least [`MAX_TRANSPORT_FAILURE_PERCENT`] percent of attempts,
-    /// or fewer than [`MIN_SHARDS_ATTEMPTED`] shards were attempted.
+    /// False when the run was aborted or incomplete, any slab failed,
+    /// transport failures were at least [`MAX_TRANSPORT_FAILURE_PERCENT`]
+    /// percent of attempts, or attempts were below 10 per slab.
     valid: bool,
+    /// `0` when `valid` is true, `1` otherwise. With a report requested,
+    /// the process exits with this status.
+    exit_code: u8,
     invalid_reasons: Vec<String>,
+    /// CLI profile name. The app key is not included.
+    profile: String,
+    /// `git rev-parse HEAD` from the build, when git was available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdk_commit: Option<String>,
     shards_attempted: usize,
     shards_succeeded: usize,
     failure_counts: FailureCounts,
@@ -1051,12 +1090,27 @@ fn write_shard_failures_report(
 
     let download_completed = ctx.download_completed && !ctx.aborted;
     let shards_attempted = ctx.shards_succeeded.saturating_add(failures.len());
+    let failed_slabs = {
+        let mut v: Vec<usize> = slab_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.slab_index)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        v.sort_unstable();
+        v
+    };
     let invalid_reasons = validity_reasons(
         ctx.aborted,
         download_completed,
         shards_attempted,
         failure_counts.transport,
+        failed_slabs.len(),
+        total_slabs,
     );
+    let valid = invalid_reasons.is_empty();
 
     let report = ShardFailuresReport {
         download_duration_ms: download_duration.as_millis(),
@@ -1067,25 +1121,17 @@ fn write_shard_failures_report(
         cycle_buckets,
         events,
         total_slabs,
-        failed_slabs: {
-            let mut v: Vec<usize> = slab_failures
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|f| f.slab_index)
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            v.sort_unstable();
-            v
-        },
+        failed_slabs,
         schema_version: SHARD_FAILURES_SCHEMA_VERSION,
         started_at: rfc3339_utc(ctx.started_at),
         finished_at: rfc3339_utc(ctx.finished_at),
         object_key: ctx.object_key.clone(),
         download_completed,
-        valid: invalid_reasons.is_empty(),
+        valid,
+        exit_code: u8::from(!valid),
         invalid_reasons,
+        profile: ctx.profile.clone(),
+        sdk_commit: sdk_commit(),
         shards_attempted,
         shards_succeeded: ctx.shards_succeeded,
         fund_refusals_total: failure_counts.out_of_funds,
@@ -1096,7 +1142,8 @@ fn write_shard_failures_report(
             .map(|(host_key, counts)| HostFailureCounts { host_key, counts })
             .collect(),
         limits: ValidityLimits {
-            min_shards_attempted: MIN_SHARDS_ATTEMPTED,
+            min_shards_attempted: required_shard_attempts(total_slabs),
+            min_shards_per_slab: MIN_SHARDS_PER_SLAB,
             max_transport_failure_percent: MAX_TRANSPORT_FAILURE_PERCENT,
         },
         failure_counts,
@@ -1237,7 +1284,7 @@ mod shard_failures_report_tests {
             &no_slab_failures,
             Duration::from_secs(300),
             4,
-            &completed_context(30),
+            &completed_context(40),
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1282,7 +1329,10 @@ mod shard_failures_report_tests {
         assert_eq!(report.schema_version, SHARD_FAILURES_SCHEMA_VERSION);
         assert!(report.started_at.ends_with('Z'), "{}", report.started_at);
         assert!(report.finished_at.ends_with('Z'), "{}", report.finished_at);
-        assert_eq!(report.limits.min_shards_attempted, MIN_SHARDS_ATTEMPTED);
+        assert_eq!(report.limits.min_shards_attempted, 40);
+        assert_eq!(report.limits.min_shards_per_slab, MIN_SHARDS_PER_SLAB);
+        assert_eq!(report.exit_code, 0);
+        assert_eq!(report.profile, "probe");
         assert_eq!(
             report.limits.max_transport_failure_percent,
             MAX_TRANSPORT_FAILURE_PERCENT
@@ -1300,7 +1350,7 @@ mod shard_failures_report_tests {
             failure(1, 1, ShardFailureKind::Transport, recorded, 20),
             failure(1, 2, ShardFailureKind::Transport, recorded, 30),
         ]));
-        let report = write_completed(&failures, 12_000, &[]).unwrap();
+        let report = write_completed(&failures, 12_000, 8, &[]).unwrap();
         assert_eq!(report.total_refusals, 3);
         assert_eq!(report.peak_refusals_per_slab, 1);
         assert_eq!(report.peak_fund_refusals_per_slab, 0);
@@ -1353,7 +1403,7 @@ mod shard_failures_report_tests {
                 5,
             ),
         ]));
-        let report = write_completed(&failures, 100, &[]).unwrap();
+        let report = write_completed(&failures, 100, 1, &[]).unwrap();
         assert_eq!(report.peak_refusals_per_slab, 5);
         assert_eq!(report.peak_fund_refusals_per_slab, 2);
         assert_eq!(report.peak_fund_slab_index, Some(4));
@@ -1442,13 +1492,13 @@ mod shard_failures_report_tests {
     #[test]
     fn transport_share_boundary() {
         let four = repeat_transport(4);
-        let under = write_completed(&four, 96, &[]).unwrap();
+        let under = write_completed(&four, 96, 1, &[]).unwrap();
         assert_eq!(under.shards_attempted, 100);
         assert_eq!(under.failure_counts.transport, 4);
         assert!(under.valid, "{:?}", under.invalid_reasons);
 
         let five = repeat_transport(5);
-        let at_limit = write_completed(&five, 95, &[]).unwrap();
+        let at_limit = write_completed(&five, 95, 1, &[]).unwrap();
         assert_eq!(at_limit.shards_attempted, 100);
         assert!(!at_limit.valid);
         assert!(
@@ -1461,20 +1511,39 @@ mod shard_failures_report_tests {
     }
 
     #[test]
-    fn shard_attempt_boundary() {
+    fn shard_attempt_floor_is_ten_per_slab() {
         let none = Arc::new(Mutex::new(Vec::new()));
-        let too_few = write_completed(&none, 29, &[]).unwrap();
-        assert!(!too_few.valid);
+        // Eight slabs need 80 attempts. Thirty attempts is only a few slabs.
+        let partial = write_completed(&none, 30, 8, &[]).unwrap();
+        assert_eq!(partial.limits.min_shards_attempted, 80);
+        assert!(!partial.valid);
+        assert_eq!(partial.exit_code, 1);
         assert!(
-            too_few
+            partial
                 .invalid_reasons
                 .iter()
                 .any(|r| r == "too_few_shards_attempted")
         );
 
-        let enough = write_completed(&none, 30, &[]).unwrap();
+        let one_short = write_completed(&none, 79, 8, &[]).unwrap();
+        assert!(!one_short.valid);
+
+        let enough = write_completed(&none, 80, 8, &[]).unwrap();
         assert!(enough.valid, "{:?}", enough.invalid_reasons);
+        assert_eq!(enough.exit_code, 0);
         assert!(enough.download_completed);
+    }
+
+    #[test]
+    fn failed_slabs_invalidate_a_finished_run() {
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let report = write_completed(&failures, 80, 8, &[3]).unwrap();
+        assert_eq!(report.failed_slabs, vec![3]);
+        assert!(report.download_completed);
+        assert!(!report.valid);
+        assert_eq!(report.exit_code, 1);
+        assert!(report.invalid_reasons.iter().any(|r| r == "failed_slabs"));
+        assert!(probe_decision(std::path::Path::new("report.json"), &report, None).is_err());
     }
 
     #[test]
@@ -1487,68 +1556,122 @@ mod shard_failures_report_tests {
             1,
         )]));
         let path = temp_report_path("keys");
-        write_shard_failures_report(
+        let report = write_shard_failures_report(
             &path,
             &failures,
-            &Arc::new(Mutex::new(vec![SlabFailure {
-                slab_index: 3,
-                error: "not enough shards".into(),
-            }])),
+            &Arc::new(Mutex::new(Vec::new())),
             Duration::from_secs(1),
-            8,
-            &completed_context(40),
+            1,
+            &completed_context(10),
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).ok();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for key in [
-            "download_duration_ms",
-            "total_refusals",
-            "distinct_hosts_refused",
-            "peak_refusals_per_slab",
-            "peak_slab_index",
-            "cycle_buckets",
-            "events",
-            "total_slabs",
-            "failed_slabs",
-            "schema_version",
-            "started_at",
-            "finished_at",
-            "object_key",
-            "download_completed",
-            "valid",
-            "invalid_reasons",
-            "shards_attempted",
-            "shards_succeeded",
-            "failure_counts",
-            "fund_refusals_total",
-            "peak_fund_refusals_per_slab",
-            "peak_fund_slab_index",
-            "per_host",
-            "limits",
-        ] {
-            assert!(value.get(key).is_some(), "missing {key}");
+
+        assert_u64(&value, "download_duration_ms");
+        assert_u64(&value, "total_refusals");
+        assert_u64(&value, "distinct_hosts_refused");
+        assert_u64(&value, "peak_refusals_per_slab");
+        assert_u64(&value, "peak_slab_index");
+        assert!(value["cycle_buckets"].is_array(), "cycle_buckets");
+        assert!(value["events"].is_array(), "events");
+        assert_u64(&value, "total_slabs");
+        assert_eq!(value["total_slabs"], 1);
+        assert!(value["failed_slabs"].is_array(), "failed_slabs");
+        assert_eq!(value["failed_slabs"], serde_json::json!([]));
+        assert_u64(&value, "schema_version");
+        assert_eq!(value["schema_version"], SHARD_FAILURES_SCHEMA_VERSION);
+        assert!(value["started_at"].is_string(), "started_at");
+        assert!(value["finished_at"].is_string(), "finished_at");
+        assert!(value["object_key"].is_string(), "object_key");
+        assert_eq!(value["object_key"], "abc");
+        assert!(
+            value["download_completed"].is_boolean(),
+            "download_completed"
+        );
+        assert_eq!(value["download_completed"], true);
+        assert!(value["valid"].is_boolean(), "valid");
+        assert_eq!(value["valid"], true);
+        assert!(report.valid);
+        assert_eq!(value["exit_code"], 0);
+        assert!(value["invalid_reasons"].is_array(), "invalid_reasons");
+        assert_eq!(value["invalid_reasons"], serde_json::json!([]));
+        assert!(value["profile"].is_string(), "profile");
+        assert_eq!(value["profile"], "probe");
+        assert!(value.get("app_key").is_none());
+        match value.get("sdk_commit") {
+            None => assert!(report.sdk_commit.is_none()),
+            Some(commit) => {
+                let text = commit.as_str().expect("sdk_commit is a string");
+                assert!(!text.is_empty());
+                assert!(text.chars().all(|c| c.is_ascii_hexdigit()), "{text}");
+            }
         }
-        let event = &value["events"][0];
-        for key in [
-            "host_key",
-            "shard_index",
-            "slab_index",
-            "since_download_start_ms",
-            "funding_cycle",
-            "elapsed_ms",
-            "error",
-            "kind",
-        ] {
-            assert!(event.get(key).is_some(), "event missing {key}");
+        assert_u64(&value, "shards_attempted");
+        assert_u64(&value, "shards_succeeded");
+        assert_u64(&value, "fund_refusals_total");
+        assert_u64(&value, "peak_fund_refusals_per_slab");
+        assert_u64(&value, "peak_fund_slab_index");
+        for key in ["out_of_funds", "transport", "host_refused_other", "unknown"] {
+            assert!(value["failure_counts"][key].is_u64(), "{key}");
         }
-        assert_eq!(event["kind"], "out_of_funds");
-        assert_eq!(event["error"], "not enough funds (5)");
-        assert_eq!(value["failed_slabs"], serde_json::json!([3]));
-        assert!(value["per_host"][0].get("transport").is_some());
+        assert!(value["per_host"].is_array(), "per_host");
+        assert!(value["per_host"][0]["host_key"].is_string());
+        assert!(value["per_host"][0]["transport"].is_u64());
         assert!(value["per_host"][0].get("counts").is_none());
-        assert!(value["failure_counts"].get("out_of_funds").is_some());
+        assert_u64(&value["limits"], "min_shards_attempted");
+        assert_eq!(value["limits"]["min_shards_per_slab"], MIN_SHARDS_PER_SLAB);
+        assert_u64(&value["limits"], "max_transport_failure_percent");
+
+        let event = &value["events"][0];
+        assert!(event["host_key"].is_string(), "host_key");
+        assert_u64(event, "shard_index");
+        assert_u64(event, "slab_index");
+        assert_u64(event, "since_download_start_ms");
+        assert_u64(event, "funding_cycle");
+        assert_u64(event, "elapsed_ms");
+        assert_eq!(event["error"], "not enough funds (5)");
+        assert_eq!(event["kind"], "out_of_funds");
+        let bucket = &value["cycle_buckets"][0];
+        assert_u64(bucket, "funding_cycle");
+        assert_u64(bucket, "refusal_count");
+        assert_u64(bucket, "distinct_hosts_refused");
+    }
+
+    #[test]
+    fn sdk_commit_is_omitted_when_the_build_has_none() {
+        assert_eq!(sdk_commit_from(None), None);
+        assert_eq!(sdk_commit_from(Some("")), None);
+        assert_eq!(sdk_commit_from(Some("   ")), None);
+        assert_eq!(
+            sdk_commit_from(Some("0123abcd")),
+            Some("0123abcd".to_string())
+        );
+    }
+
+    #[test]
+    fn profile_label_is_recorded_without_a_secret() {
+        let mut ctx = completed_context(10);
+        ctx.profile = "acct-label".to_string();
+        let path = temp_report_path("profile");
+        let report = write_shard_failures_report(
+            &path,
+            &Arc::new(Mutex::new(Vec::new())),
+            &Arc::new(Mutex::new(Vec::new())),
+            Duration::from_secs(1),
+            1,
+            &ctx,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(report.profile, "acct-label");
+        assert!(report.valid, "{:?}", report.invalid_reasons);
+        assert!(!text.contains("app_key"));
+        assert!(!text.contains("acct-label-secret"));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["profile"], "acct-label");
     }
 
     fn host_key(seed: u8) -> sia_core::signing::PublicKey {
@@ -1583,7 +1706,16 @@ mod shard_failures_report_tests {
             download_completed: true,
             shards_succeeded,
             object_key: "abc".to_string(),
+            profile: "probe".to_string(),
         }
+    }
+
+    fn assert_u64(value: &serde_json::Value, key: &str) {
+        assert!(
+            value[key].is_u64(),
+            "{key} should be a number, got {}",
+            value[key]
+        );
     }
 
     fn temp_report_path(label: &str) -> std::path::PathBuf {
@@ -1600,6 +1732,7 @@ mod shard_failures_report_tests {
     fn write_completed(
         failures: &Arc<Mutex<Vec<(Duration, ShardFailure)>>>,
         shards_succeeded: usize,
+        total_slabs: usize,
         failed_slabs: &[usize],
     ) -> Result<ShardFailuresReport, Box<dyn Error>> {
         let path = temp_report_path("case");
@@ -1617,7 +1750,7 @@ mod shard_failures_report_tests {
             failures,
             &slabs,
             Duration::from_secs(60),
-            8,
+            total_slabs,
             &completed_context(shards_succeeded),
         );
         std::fs::remove_file(&path).ok();
@@ -1698,6 +1831,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 download_options,
                 host_summary,
                 shard_failures_report,
+                &cli.profile,
             )
             .await
         }
@@ -1722,6 +1856,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 output,
                 shard_failures_report,
                 continue_on_slab_failure,
+                &cli.profile,
             )
             .await
         }

@@ -225,13 +225,15 @@ impl SlabRecovery<AwaitingRecovery> {
         })
     }
 
+    #[rustfmt::skip]
     fn recover_shard(
         &self,
         task: SectorTask,
         inflight: Option<InflightGuard>,
         sector_offset: usize,
         sector_length: usize,
-    ) -> impl Future<Output = Result<(usize, Vec<u8>, ShardProgress), ShardFailure>> + 'static {
+    ) -> impl Future<Output = Result<(usize, Vec<u8>, ShardProgress), ShardFailure>> + 'static
+    {
         let client = self.client.clone();
         let controller = self.controller.clone();
         let account_key = self.account_key.clone();
@@ -1641,6 +1643,7 @@ mod test {
     }
 
     #[tokio::test]
+    #[rustfmt::skip]
     async fn test_continue_on_slab_failure() {
         let upload_options = UploadOptions::default();
         let optimal_data_size = upload_options.optimal_data_size();
@@ -1694,13 +1697,9 @@ mod test {
         // Baseline: without continue_on_slab_failure, the download must
         // still fail outright (today's existing, unchanged behavior).
         let mut discard = Vec::new();
-        let mut download = Download::new(
-            &obj,
-            hosts.clone(),
-            app_key.clone(),
-            DownloadOptions::default(),
-        )
-        .unwrap();
+        let mut download =
+            Download::new(&obj, hosts.clone(), app_key.clone(), DownloadOptions::default())
+                .unwrap();
         let err = tokio::io::copy(&mut download, &mut discard).await;
         assert!(
             err.is_err(),
