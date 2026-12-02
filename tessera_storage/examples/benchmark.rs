@@ -4,7 +4,7 @@ use std::io::{BufRead, stdin};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -16,8 +16,8 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tessera_storage::{
-    AppKey, AppMetadata, Builder, DownloadOptions, Hash256, Object, Sdk, ShardFailure,
-    SlabFailure, UploadOptions, generate_recovery_phrase,
+    AppKey, AppMetadata, Builder, DateTime, DownloadOptions, Hash256, Object, Sdk, ShardFailure,
+    ShardFailureKind, SlabFailure, UploadOptions, Utc, generate_recovery_phrase,
 };
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy};
@@ -35,6 +35,19 @@ const APP_META: AppMetadata = AppMetadata {
 
 const DEFAULT_INDEXER: &str = "https://index.tessera.storage";
 const DEFAULT_PROFILE: &str = "default";
+
+/// Help text shared by `run` and `download`. Kept in one place so the two
+/// flags cannot drift.
+const SHARD_FAILURES_REPORT_HELP: &str = "\
+Write a JSON report of every failed shard read during the download. \
+Each failure is classified as out_of_funds, transport, host_refused_other, \
+or unknown. Only out_of_funds counts toward peak_fund_refusals_per_slab; \
+peak_refusals_per_slab still counts every failure. The file is written \
+even when the download stops early. valid is false when the run was \
+aborted or incomplete, when any slab failed, when transport failures are \
+at least 5% of shard attempts, or when attempts are below 10 per slab. \
+The process exits non-zero unless valid is true, so a wrapper can refuse \
+to act on the file.";
 
 #[derive(Parser)]
 #[command(name = "benchmark", about = "Benchmark Sia uploads and downloads")]
@@ -83,13 +96,7 @@ enum Command {
         #[arg(long)]
         host_summary: bool,
 
-        /// Write a JSON report of every shard refusal (host low on funds,
-        /// timeout, etc.) encountered during the download -- including ones
-        /// recovered via substitution -- to this path. Includes the raw
-        /// events plus a summary: peak refusals in any single slab, and
-        /// refusal counts bucketed into 2-minute funding-cycle windows
-        /// (indexd's maintenanceFrequency) measured from download start.
-        #[arg(long)]
+        #[arg(long, help = SHARD_FAILURES_REPORT_HELP)]
         shard_failures_report: Option<PathBuf>,
     },
     /// Download an existing object by its key -- no upload. Use this
@@ -110,9 +117,7 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
 
-        /// Write a JSON shard-refusal report here (same format as `run`'s
-        /// --shard-failures-report).
-        #[arg(long)]
+        #[arg(long, help = SHARD_FAILURES_REPORT_HELP)]
         shard_failures_report: Option<PathBuf>,
 
         /// Don't abort the whole download when a slab can't reach its
@@ -531,6 +536,7 @@ async fn run_download_body(
                     self.0 += buf.len() as u64;
                     Poll::Ready(Ok(buf.len()))
                 }
+                #[rustfmt::skip]
                 fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                     Poll::Ready(Ok(()))
                 }
@@ -556,15 +562,19 @@ async fn download_only(
     output: Option<PathBuf>,
     shard_failures_report: Option<PathBuf>,
     continue_on_slab_failure: bool,
+    profile: &str,
 ) -> Result<(), Box<dyn Error>> {
     download_options = download_options.with_continue_on_slab_failure(continue_on_slab_failure);
     let obj = sdk.object(&object_key).await?;
     println!("{:<15}{}", "Size:", format_bytes(obj.size()));
     println!("{:<15}{}", "Encoded:", format_bytes(obj.encoded_size()));
 
+    let shards_succeeded = Arc::new(AtomicUsize::new(0));
+    let shards_succeeded_cb = shards_succeeded.clone();
     let download_hosts: HostStats = Arc::new(Mutex::new(HashMap::new()));
     let download_hosts_cb = download_hosts.clone();
     download_options = download_options.on_shard_downloaded(move |p| {
+        shards_succeeded_cb.fetch_add(1, Ordering::Relaxed);
         record_shard(
             &download_hosts_cb,
             p.host_key.to_string(),
@@ -592,61 +602,77 @@ async fn download_only(
 
     let total_slabs = obj.slabs().len();
     let download_progress = progress_bar(obj.size(), "download");
+    let started_at = Utc::now();
     let start = Instant::now();
     let result = run_download_body(&sdk, &obj, download_options, output).await;
+    let finished_at = Utc::now();
     let download_duration = start.elapsed();
     download_progress.finish();
 
-    // Flush whatever refusal telemetry we collected regardless of outcome --
-    // this is most valuable exactly when the download fails, since it's the
-    // only record of which host(s)/slab/cycle caused it.
-    if let Some(path) = &shard_failures_report {
-        if let Err(e) = write_shard_failures_report(
-            path,
+    let (aborted, bytes_written) = match &result {
+        Ok(n) => (false, *n),
+        Err(_) => (true, 0),
+    };
+    let download_completed = !aborted && bytes_written == obj.size();
+    let mut download_error = result.as_ref().err().map(|e| e.to_string());
+    if !aborted && !download_completed {
+        download_error = Some(format!(
+            "downloaded {bytes_written} bytes, expected {} -- treat as a failed run",
+            obj.size()
+        ));
+    }
+
+    if download_error.is_none() {
+        println!("\nDownload");
+        println!("  {:<15}{:?}", "Elapsed:", download_duration);
+        println!(
+            "  {:<15}{}",
+            "Rate:",
+            format_bitrate(obj.size(), download_duration)
+        );
+        if continue_on_slab_failure {
+            let failed = slab_failures
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.slab_index)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            println!(
+                "  {:<15}{} of {} slabs failed (continue-on-slab-failure mode: failed slabs are zero-filled, not real data)",
+                "Slabs:", failed, total_slabs
+            );
+        }
+        print_host_summary("Download", &download_hosts);
+    }
+
+    if let Some(path) = shard_failures_report {
+        // The report is written on every outcome, including an abort. An
+        // abort used to look like a clean run (zero events). `valid` and
+        // the process status both say otherwise.
+        finish_probe(
+            &path,
             &failures,
             &slab_failures,
             download_duration,
             total_slabs,
-        ) {
-            eprintln!("warning: failed to write shard failures report: {e}");
-        } else {
-            println!("\nShard failures report written to {}", path.display());
-        }
+            &ProbeContext {
+                started_at,
+                finished_at,
+                aborted,
+                download_completed,
+                shards_succeeded: shards_succeeded.load(Ordering::Relaxed),
+                object_key: object_key.to_string(),
+                profile: profile.to_string(),
+            },
+            download_error.as_deref(),
+        )?;
+        return Ok(());
     }
-
-    let bytes_written = result?;
-
-    if !continue_on_slab_failure && bytes_written != obj.size() {
-        return Err(format!(
-            "downloaded {bytes_written} bytes, expected {} -- treat as a failed run",
-            obj.size()
-        )
-        .into());
+    match download_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
-
-    println!("\nDownload");
-    println!("  {:<15}{:?}", "Elapsed:", download_duration);
-    println!(
-        "  {:<15}{}",
-        "Rate:",
-        format_bitrate(obj.size(), download_duration)
-    );
-    if continue_on_slab_failure {
-        let failed = slab_failures
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|f| f.slab_index)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        println!(
-            "  {:<15}{} of {} slabs failed (continue-on-slab-failure mode: failed slabs are zero-filled, not real data)",
-            "Slabs:", failed, total_slabs
-        );
-    }
-
-    print_host_summary("Download", &download_hosts);
-    Ok(())
 }
 
 async fn run_benchmark(
@@ -656,7 +682,8 @@ async fn run_benchmark(
     mut download_options: DownloadOptions,
     host_summary: bool,
     shard_failures_report: Option<PathBuf>,
-) {
+    profile: &str,
+) -> Result<(), Box<dyn Error>> {
     let seed: u64 = rand::random();
     let reader = SeededReader::new(seed, size);
 
@@ -689,13 +716,16 @@ async fn run_benchmark(
     let obj = sdk
         .upload(Object::default(), reader, upload_options)
         .await
-        .expect("failed to upload object");
+        .map_err(|e| -> Box<dyn Error> { e.into() })?;
     let upload_duration = start.elapsed();
     upload_progress.finish();
 
+    let shards_succeeded = Arc::new(AtomicUsize::new(0));
+    let shards_succeeded_cb = shards_succeeded.clone();
     let download_hosts: HostStats = Arc::new(Mutex::new(HashMap::new()));
     let download_hosts_cb = download_hosts.clone();
     download_options = download_options.on_shard_downloaded(move |p| {
+        shards_succeeded_cb.fetch_add(1, Ordering::Relaxed);
         record_shard(
             &download_hosts_cb,
             p.host_key.to_string(),
@@ -704,10 +734,8 @@ async fn run_benchmark(
         );
     });
 
-    // Shard-refusal telemetry (added 2026-11-28 for the funding-floor
-    // trial): every host refusal/failure during the download, timestamped
-    // relative to download start so refusals can be bucketed into
-    // funding-cycle windows after the fact.
+    // Every failed shard read during the download, timestamped relative to
+    // download start so events can be bucketed into funding-cycle windows.
     let failures: Arc<Mutex<Vec<(Duration, ShardFailure)>>> = Arc::new(Mutex::new(Vec::new()));
     let download_start_marker = Instant::now();
     if shard_failures_report.is_some() {
@@ -721,73 +749,171 @@ async fn run_benchmark(
     }
 
     let download_progress = progress_bar(size as u64, "download");
-    let start = Instant::now();
     let mut verifier = SeededVerifier::new(seed, size, download_progress.clone());
-    let mut reader = sdk
-        .download(&obj, download_options)
-        .await
-        .expect("failed to start download");
-    copy(&mut reader, &mut verifier)
-        .await
-        .expect("failed to copy data");
+    let started_at = Utc::now();
+    let start = Instant::now();
+    let download_result = sdk.download(&obj, download_options).await;
+    let download_error = match download_result {
+        Ok(mut reader) => copy(&mut reader, &mut verifier)
+            .await
+            .err()
+            .map(|e| format!("failed to copy data: {e}")),
+        Err(e) => Some(format!("failed to start download: {e}")),
+    };
+    let finished_at = Utc::now();
     let download_duration = start.elapsed();
     download_progress.finish();
-    println!("\n{:<15}{}", "Size:", format_bytes(obj.size()));
-    println!("{:<15}{}", "Encoded:", format_bytes(obj.encoded_size()));
-    println!("\nUpload");
-    println!("  {:<15}{:?}", "Elapsed:", upload_duration);
-    println!(
-        "  {:<15}{}",
-        "Rate:",
-        format_bitrate(obj.size(), upload_duration)
-    );
-    println!(
-        "  {:<15}{}",
-        "Encoded Rate:",
-        format_bitrate(obj.encoded_size(), upload_duration)
-    );
 
-    println!("\nDownload");
-    println!("  {:<15}{:?}", "Elapsed:", download_duration);
-    println!("  {:<15}{:?}", "TTFB:", verifier.ttfb().unwrap_or_default());
-    println!(
-        "  {:<15}{}",
-        "Rate:",
-        format_bitrate(obj.size(), download_duration)
-    );
-    println!(
-        "  {:<15}{:?}",
-        "Max latency:",
-        verifier.gap_max().unwrap_or_default()
-    );
+    if download_error.is_none() {
+        println!("\n{:<15}{}", "Size:", format_bytes(obj.size()));
+        println!("{:<15}{}", "Encoded:", format_bytes(obj.encoded_size()));
+        println!("\nUpload");
+        println!("  {:<15}{:?}", "Elapsed:", upload_duration);
+        println!(
+            "  {:<15}{}",
+            "Rate:",
+            format_bitrate(obj.size(), upload_duration)
+        );
+        println!(
+            "  {:<15}{}",
+            "Encoded Rate:",
+            format_bitrate(obj.encoded_size(), upload_duration)
+        );
 
-    if host_summary {
-        print_host_summary("Upload", &upload_hosts);
-        print_host_summary("Download", &download_hosts);
+        println!("\nDownload");
+        println!("  {:<15}{:?}", "Elapsed:", download_duration);
+        println!("  {:<15}{:?}", "TTFB:", verifier.ttfb().unwrap_or_default());
+        println!(
+            "  {:<15}{}",
+            "Rate:",
+            format_bitrate(obj.size(), download_duration)
+        );
+        println!(
+            "  {:<15}{:?}",
+            "Max latency:",
+            verifier.gap_max().unwrap_or_default()
+        );
+
+        if host_summary {
+            print_host_summary("Upload", &upload_hosts);
+            print_host_summary("Download", &download_hosts);
+        }
     }
 
     if let Some(path) = shard_failures_report {
         let no_slab_failures: Arc<Mutex<Vec<SlabFailure>>> = Arc::new(Mutex::new(Vec::new()));
-        if let Err(e) = write_shard_failures_report(
+        let aborted = download_error.is_some();
+        finish_probe(
             &path,
             &failures,
             &no_slab_failures,
             download_duration,
             obj.slabs().len(),
-        ) {
-            eprintln!("failed to write shard failures report to {path:?}: {e}");
-        } else {
-            println!("\nShard failures report written to {}", path.display());
-        }
+            &ProbeContext {
+                started_at,
+                finished_at,
+                aborted,
+                download_completed: !aborted,
+                shards_succeeded: shards_succeeded.load(Ordering::Relaxed),
+                object_key: obj.id().to_string(),
+                profile: profile.to_string(),
+            },
+            download_error.as_deref(),
+        )?;
+        return Ok(());
+    }
+    match download_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
-/// Funding cycle window used by indexd's maintenance loop
-/// (`maintenanceFrequency: 2 * time.Minute`, contracts/manager.go). Used
-/// to bucket refusal events into cycle windows for peak-depletion analysis.
+/// Two-minute window used to bucket failure events. Cycle 0 is the first
+/// two minutes of the download.
 const FUNDING_CYCLE: Duration = Duration::from_secs(120);
 
-#[derive(Serialize)]
+/// Report schema written by this binary. Reports without this version are
+/// an older shape that counted every failure as a refusal.
+const SHARD_FAILURES_SCHEMA_VERSION: u32 = 2;
+
+/// Shard reads required per slab before the sample covers the object.
+/// A standard slab needs 10 successes; fewer attempts than `total_slabs`
+/// times this means the run stopped before every slab was tried.
+const MIN_SHARDS_PER_SLAB: usize = 10;
+
+/// Transport failures at or above this percent of attempts mean the run
+/// measured connectivity, not account balances.
+const MAX_TRANSPORT_FAILURE_PERCENT: u8 = 5;
+
+/// Timestamps bound the download itself. `aborted` means the read returned
+/// an error. `download_completed` means every object byte was read.
+/// `profile` is the CLI profile name, never the app key.
+struct ProbeContext {
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+    aborted: bool,
+    download_completed: bool,
+    shards_succeeded: usize,
+    object_key: String,
+    profile: String,
+}
+
+fn required_shard_attempts(total_slabs: usize) -> usize {
+    total_slabs.saturating_mul(MIN_SHARDS_PER_SLAB)
+}
+
+/// Commit baked in at build time. Missing or blank means the report omits it.
+fn sdk_commit_from(raw: Option<&str>) -> Option<String> {
+    let commit = raw?.trim();
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit.to_string())
+    }
+}
+
+fn sdk_commit() -> Option<String> {
+    sdk_commit_from(option_env!("TESSERA_SDK_GIT_COMMIT"))
+}
+
+fn rfc3339_utc(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn too_many_transport(transport: usize, attempted: usize) -> bool {
+    attempted > 0
+        && transport.saturating_mul(100)
+            >= attempted.saturating_mul(MAX_TRANSPORT_FAILURE_PERCENT as usize)
+}
+
+fn validity_reasons(
+    aborted: bool,
+    download_completed: bool,
+    attempted: usize,
+    transport: usize,
+    failed_slabs: usize,
+    total_slabs: usize,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if aborted {
+        reasons.push("aborted".to_string());
+    }
+    if !download_completed {
+        reasons.push("incomplete".to_string());
+    }
+    if failed_slabs > 0 {
+        reasons.push("failed_slabs".to_string());
+    }
+    if too_many_transport(transport, attempted) {
+        reasons.push("too_many_transport_errors".to_string());
+    }
+    if attempted < required_shard_attempts(total_slabs) {
+        reasons.push("too_few_shards_attempted".to_string());
+    }
+    reasons
+}
+
+#[derive(Serialize, Deserialize)]
 struct ShardFailureEvent {
     host_key: String,
     shard_index: usize,
@@ -796,41 +922,104 @@ struct ShardFailureEvent {
     funding_cycle: u64,
     elapsed_ms: u128,
     error: String,
+    kind: ShardFailureKind,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct CycleBucket {
     funding_cycle: u64,
     refusal_count: usize,
     distinct_hosts_refused: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct FailureCounts {
+    out_of_funds: usize,
+    transport: usize,
+    host_refused_other: usize,
+    unknown: usize,
+}
+
+impl FailureCounts {
+    fn add(&mut self, kind: ShardFailureKind) {
+        match kind {
+            ShardFailureKind::OutOfFunds => self.out_of_funds += 1,
+            ShardFailureKind::Transport => self.transport += 1,
+            ShardFailureKind::HostRefusedOther => self.host_refused_other += 1,
+            ShardFailureKind::Unknown => self.unknown += 1,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct HostFailureCounts {
+    host_key: String,
+    #[serde(flatten)]
+    counts: FailureCounts,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ValidityLimits {
+    /// `total_slabs * min_shards_per_slab` for this object.
+    min_shards_attempted: usize,
+    min_shards_per_slab: usize,
+    max_transport_failure_percent: u8,
+}
+
+#[derive(Serialize, Deserialize)]
 struct ShardFailuresReport {
     download_duration_ms: u128,
     total_refusals: usize,
     distinct_hosts_refused: usize,
-    /// The highest number of refusals observed for any single slab -- the
-    /// number you get by asking "which slab had the worst time getting to
-    /// min_shards successes".
+    /// The highest number of failures of any kind in one slab.
+    /// [`ShardFailuresReport::peak_fund_refusals_per_slab`] is the funding
+    /// signal; this field still counts transport errors and every other
+    /// failure.
     peak_refusals_per_slab: usize,
     /// slab_index of the slab that hit peak_refusals_per_slab (first one,
     /// if tied).
     peak_slab_index: Option<usize>,
-    /// Refusals bucketed into 2-minute funding-cycle windows (cycle 0 =
-    /// the first 2 minutes of the download, etc.). The cycle with the
-    /// highest refusal_count is the empirical "max depletion within one
-    /// funding cycle" for this run.
+    /// Failures of every kind, bucketed into 2-minute windows measured
+    /// from download start. Cycle 0 is the first two minutes.
     cycle_buckets: Vec<CycleBucket>,
     events: Vec<ShardFailureEvent>,
-    /// Total slabs in the object (from the object's own manifest), present
-    /// regardless of whether --continue-on-slab-failure was set.
+    /// Total slabs in the object, from the object's own manifest.
     total_slabs: usize,
-    /// Slab indices that outright failed to reach their minimum shard
-    /// count (i.e. would have aborted the download without
-    /// --continue-on-slab-failure). Empty unless that flag was set, since
-    /// without it the run stops at the first such slab anyway.
+    /// Slab indices that could not reach their minimum shard count.
+    /// Empty unless `--continue-on-slab-failure` was set, because without
+    /// it the run stops at the first such slab.
     failed_slabs: Vec<usize>,
+    schema_version: u32,
+    /// UTC start of this download.
+    started_at: String,
+    /// UTC end of this download.
+    finished_at: String,
+    object_key: String,
+    download_completed: bool,
+    /// False when the run was aborted or incomplete, any slab failed,
+    /// transport failures were at least [`MAX_TRANSPORT_FAILURE_PERCENT`]
+    /// percent of attempts, or attempts were below 10 per slab.
+    valid: bool,
+    /// `0` when `valid` is true, `1` otherwise. With a report requested,
+    /// the process exits with this status.
+    exit_code: u8,
+    invalid_reasons: Vec<String>,
+    /// CLI profile name. The app key is not included.
+    profile: String,
+    /// `git rev-parse HEAD` from the build, when git was available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdk_commit: Option<String>,
+    shards_attempted: usize,
+    shards_succeeded: usize,
+    failure_counts: FailureCounts,
+    fund_refusals_total: usize,
+    /// Highest number of [`ShardFailureKind::OutOfFunds`] failures in one
+    /// slab. This is the only peak a funding decision should read, and
+    /// only when [`ShardFailuresReport::valid`] is true.
+    peak_fund_refusals_per_slab: usize,
+    peak_fund_slab_index: Option<usize>,
+    per_host: Vec<HostFailureCounts>,
+    limits: ValidityLimits,
 }
 
 fn write_shard_failures_report(
@@ -839,34 +1028,52 @@ fn write_shard_failures_report(
     slab_failures: &Arc<Mutex<Vec<SlabFailure>>>,
     download_duration: Duration,
     total_slabs: usize,
-) -> Result<(), Box<dyn Error>> {
+    ctx: &ProbeContext,
+) -> Result<ShardFailuresReport, Box<dyn Error>> {
     let failures = failures.lock().unwrap();
 
     let mut per_slab: HashMap<usize, usize> = HashMap::new();
-    let mut per_cycle: BTreeMap<u64, (usize, std::collections::HashSet<String>)> =
-        BTreeMap::new();
+    let mut per_slab_funds: HashMap<usize, usize> = HashMap::new();
+    let mut per_cycle: BTreeMap<u64, (usize, std::collections::HashSet<String>)> = BTreeMap::new();
     let mut distinct_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut per_host: BTreeMap<String, FailureCounts> = BTreeMap::new();
+    let mut failure_counts = FailureCounts::default();
     let mut events = Vec::with_capacity(failures.len());
 
-    for (since_start, f) in failures.iter() {
+    for (since_start, failure) in failures.iter() {
         let cycle = since_start.as_secs() / FUNDING_CYCLE.as_secs();
-        *per_slab.entry(f.slab_index).or_default() += 1;
+        *per_slab.entry(failure.slab_index).or_default() += 1;
+        if failure.kind == ShardFailureKind::OutOfFunds {
+            *per_slab_funds.entry(failure.slab_index).or_default() += 1;
+        }
         let entry = per_cycle.entry(cycle).or_default();
         entry.0 += 1;
-        entry.1.insert(f.host_key.to_string());
-        distinct_hosts.insert(f.host_key.to_string());
+        let host_key = failure.host_key.to_string();
+        entry.1.insert(host_key.clone());
+        distinct_hosts.insert(host_key.clone());
+        failure_counts.add(failure.kind);
+        per_host
+            .entry(host_key.clone())
+            .or_default()
+            .add(failure.kind);
         events.push(ShardFailureEvent {
-            host_key: f.host_key.to_string(),
-            shard_index: f.shard_index,
-            slab_index: f.slab_index,
+            host_key,
+            shard_index: failure.shard_index,
+            slab_index: failure.slab_index,
             since_download_start_ms: since_start.as_millis(),
             funding_cycle: cycle,
-            elapsed_ms: f.elapsed.as_millis(),
-            error: f.error.clone(),
+            elapsed_ms: failure.elapsed.as_millis(),
+            error: failure.error.clone(),
+            kind: failure.kind,
         });
     }
 
     let (peak_slab_index, peak_refusals_per_slab) = per_slab
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .map(|(slab, count)| (Some(*slab), *count))
+        .unwrap_or((None, 0));
+    let (peak_fund_slab_index, peak_fund_refusals_per_slab) = per_slab_funds
         .iter()
         .max_by_key(|(_, count)| **count)
         .map(|(slab, count)| (Some(*slab), *count))
@@ -881,6 +1088,30 @@ fn write_shard_failures_report(
         })
         .collect();
 
+    let download_completed = ctx.download_completed && !ctx.aborted;
+    let shards_attempted = ctx.shards_succeeded.saturating_add(failures.len());
+    let failed_slabs = {
+        let mut v: Vec<usize> = slab_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.slab_index)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let invalid_reasons = validity_reasons(
+        ctx.aborted,
+        download_completed,
+        shards_attempted,
+        failure_counts.transport,
+        failed_slabs.len(),
+        total_slabs,
+    );
+    let valid = invalid_reasons.is_empty();
+
     let report = ShardFailuresReport {
         download_duration_ms: download_duration.as_millis(),
         total_refusals: events.len(),
@@ -890,28 +1121,94 @@ fn write_shard_failures_report(
         cycle_buckets,
         events,
         total_slabs,
-        failed_slabs: {
-            let mut v: Vec<usize> = slab_failures
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|f| f.slab_index)
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            v.sort_unstable();
-            v
+        failed_slabs,
+        schema_version: SHARD_FAILURES_SCHEMA_VERSION,
+        started_at: rfc3339_utc(ctx.started_at),
+        finished_at: rfc3339_utc(ctx.finished_at),
+        object_key: ctx.object_key.clone(),
+        download_completed,
+        valid,
+        exit_code: u8::from(!valid),
+        invalid_reasons,
+        profile: ctx.profile.clone(),
+        sdk_commit: sdk_commit(),
+        shards_attempted,
+        shards_succeeded: ctx.shards_succeeded,
+        fund_refusals_total: failure_counts.out_of_funds,
+        peak_fund_refusals_per_slab,
+        peak_fund_slab_index,
+        per_host: per_host
+            .into_iter()
+            .map(|(host_key, counts)| HostFailureCounts { host_key, counts })
+            .collect(),
+        limits: ValidityLimits {
+            min_shards_attempted: required_shard_attempts(total_slabs),
+            min_shards_per_slab: MIN_SHARDS_PER_SLAB,
+            max_transport_failure_percent: MAX_TRANSPORT_FAILURE_PERCENT,
         },
+        failure_counts,
     };
 
     let json = serde_json::to_string_pretty(&report)?;
     std::fs::write(path, json)?;
+    Ok(report)
+}
+
+/// Writes the report, then fails the process when the download failed or
+/// the report is not valid for a funding decision.
+fn finish_probe(
+    path: &std::path::Path,
+    failures: &Arc<Mutex<Vec<(Duration, ShardFailure)>>>,
+    slab_failures: &Arc<Mutex<Vec<SlabFailure>>>,
+    download_duration: Duration,
+    total_slabs: usize,
+    ctx: &ProbeContext,
+    download_error: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let report = write_shard_failures_report(
+        path,
+        failures,
+        slab_failures,
+        download_duration,
+        total_slabs,
+        ctx,
+    )?;
+    println!("\nShard failures report written to {}", path.display());
+    probe_decision(path, &report, download_error)
+}
+
+fn probe_decision(
+    path: &std::path::Path,
+    report: &ShardFailuresReport,
+    download_error: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(error) = download_error {
+        let extra = if report.invalid_reasons.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; shard-failure report at {} is not a funding signal ({})",
+                path.display(),
+                report.invalid_reasons.join(", ")
+            )
+        };
+        return Err(format!("{error}{extra}").into());
+    }
+    if !report.valid {
+        return Err(format!(
+            "shard-failure report at {} is not valid for a funding decision ({})",
+            path.display(),
+            report.invalid_reasons.join(", ")
+        )
+        .into());
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod shard_failures_report_tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn peak_and_cycle_bucketing() {
@@ -925,6 +1222,7 @@ mod shard_failures_report_tests {
                     slab_index: 0,
                     elapsed: Duration::from_millis(50),
                     error: "insufficient funds".to_string(),
+                    kind: ShardFailureKind::OutOfFunds,
                 },
             ),
             (
@@ -935,6 +1233,7 @@ mod shard_failures_report_tests {
                     slab_index: 0,
                     elapsed: Duration::from_millis(60),
                     error: "insufficient funds".to_string(),
+                    kind: ShardFailureKind::OutOfFunds,
                 },
             ),
             // cycle 1 (120-240s): slab 1 refused by 3 different hosts --
@@ -947,6 +1246,7 @@ mod shard_failures_report_tests {
                     slab_index: 1,
                     elapsed: Duration::from_millis(40),
                     error: "insufficient funds".to_string(),
+                    kind: ShardFailureKind::OutOfFunds,
                 },
             ),
             (
@@ -957,6 +1257,7 @@ mod shard_failures_report_tests {
                     slab_index: 1,
                     elapsed: Duration::from_millis(45),
                     error: "insufficient funds".to_string(),
+                    kind: ShardFailureKind::OutOfFunds,
                 },
             ),
             (
@@ -970,35 +1271,47 @@ mod shard_failures_report_tests {
                     slab_index: 1,
                     elapsed: Duration::from_millis(55),
                     error: "insufficient funds".to_string(),
+                    kind: ShardFailureKind::OutOfFunds,
                 },
             ),
         ]));
 
-        let path = std::env::temp_dir().join(format!(
-            "shard_failures_test_{}.json",
-            std::process::id()
-        ));
+        let path = temp_report_path("peak");
         let no_slab_failures: Arc<Mutex<Vec<SlabFailure>>> = Arc::new(Mutex::new(Vec::new()));
-        write_shard_failures_report(
+        let report = write_shard_failures_report(
             &path,
             &failures,
             &no_slab_failures,
             Duration::from_secs(300),
             4,
+            &completed_context(40),
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).ok();
-        let report: ShardFailuresReportTest = serde_json::from_str(&text).unwrap();
+        let from_json: ShardFailuresReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(from_json.schema_version, report.schema_version);
+        assert_eq!(
+            from_json.peak_fund_refusals_per_slab,
+            report.peak_fund_refusals_per_slab
+        );
+        assert!(report.valid, "{:?}", report.invalid_reasons);
 
         assert_eq!(report.total_refusals, 5);
-        assert_eq!(report.distinct_hosts_refused, 4, "hosts seeded 1,2,3,4 -- host 1 repeats");
+        assert_eq!(
+            report.distinct_hosts_refused, 4,
+            "hosts seeded 1,2,3,4 -- host 1 repeats"
+        );
         assert_eq!(
             report.peak_refusals_per_slab, 3,
             "slab 1 has 3 refusals, slab 0 has 2 -- peak must be 3"
         );
         assert_eq!(report.peak_slab_index, Some(1));
-        assert_eq!(report.cycle_buckets.len(), 2, "events fall in cycle 0 and cycle 1 only");
+        assert_eq!(
+            report.cycle_buckets.len(),
+            2,
+            "events fall in cycle 0 and cycle 1 only"
+        );
         assert_eq!(report.cycle_buckets[0].funding_cycle, 0);
         assert_eq!(report.cycle_buckets[0].refusal_count, 2);
         assert_eq!(report.cycle_buckets[0].distinct_hosts_refused, 2);
@@ -1008,24 +1321,456 @@ mod shard_failures_report_tests {
             report.cycle_buckets[1].distinct_hosts_refused, 3,
             "cycle 1 has 3 events but host [1;32] repeats cycle 0's host -- within cycle 1 itself all 3 hosts (3,4,1) are distinct"
         );
+        assert_eq!(report.peak_fund_refusals_per_slab, 3);
+        assert_eq!(report.peak_fund_slab_index, Some(1));
+        assert_eq!(report.fund_refusals_total, 5);
+        assert_eq!(report.failure_counts.out_of_funds, 5);
+        assert_eq!(report.failure_counts.transport, 0);
+        assert_eq!(report.schema_version, SHARD_FAILURES_SCHEMA_VERSION);
+        assert!(report.started_at.ends_with('Z'), "{}", report.started_at);
+        assert!(report.finished_at.ends_with('Z'), "{}", report.finished_at);
+        assert_eq!(report.limits.min_shards_attempted, 40);
+        assert_eq!(report.limits.min_shards_per_slab, MIN_SHARDS_PER_SLAB);
+        assert_eq!(report.exit_code, 0);
+        assert_eq!(report.profile, "probe");
+        assert_eq!(
+            report.limits.max_transport_failure_percent,
+            MAX_TRANSPORT_FAILURE_PERCENT
+        );
     }
 
-    // Local mirror of the real report shape for deserializing in the test
-    // without needing to make every field of the real structs `pub(crate)`.
-    #[derive(serde::Deserialize)]
-    struct ShardFailuresReportTest {
-        total_refusals: usize,
-        distinct_hosts_refused: usize,
-        peak_refusals_per_slab: usize,
-        peak_slab_index: Option<usize>,
-        cycle_buckets: Vec<CycleBucketTest>,
+    #[test]
+    fn recorded_transport_errors_do_not_count_as_fund_refusals() {
+        // Three connectivity failures, the shape of a recorded probe run
+        // whose every event was "no endpoint". They must not move the
+        // funding peak.
+        let recorded = "rhp4 error: transport error: no endpoint";
+        let failures = Arc::new(Mutex::new(vec![
+            failure(1, 0, ShardFailureKind::Transport, recorded, 10),
+            failure(1, 1, ShardFailureKind::Transport, recorded, 20),
+            failure(1, 2, ShardFailureKind::Transport, recorded, 30),
+        ]));
+        let report = write_completed(&failures, 12_000, 8, &[]).unwrap();
+        assert_eq!(report.total_refusals, 3);
+        assert_eq!(report.peak_refusals_per_slab, 1);
+        assert_eq!(report.peak_fund_refusals_per_slab, 0);
+        assert_eq!(report.fund_refusals_total, 0);
+        assert_eq!(report.failure_counts.transport, 3);
+        assert_eq!(report.per_host.len(), 1);
+        assert_eq!(report.per_host[0].counts.transport, 3);
+        assert_eq!(report.per_host[0].counts.out_of_funds, 0);
+        assert!(report.valid, "{:?}", report.invalid_reasons);
+        assert!(report.download_completed);
+        probe_decision(std::path::Path::new("report.json"), &report, None).unwrap();
     }
 
-    #[derive(serde::Deserialize)]
-    struct CycleBucketTest {
-        funding_cycle: u64,
-        refusal_count: usize,
-        distinct_hosts_refused: usize,
+    #[test]
+    fn only_out_of_funds_counts_toward_the_funding_peak() {
+        let failures = Arc::new(Mutex::new(vec![
+            failure(
+                1,
+                4,
+                ShardFailureKind::OutOfFunds,
+                "not enough funds (5)",
+                1,
+            ),
+            failure(
+                2,
+                4,
+                ShardFailureKind::OutOfFunds,
+                "not enough funds (5)",
+                2,
+            ),
+            failure(
+                3,
+                4,
+                ShardFailureKind::Transport,
+                "rhp4 error: RHP error: transport error: no endpoint",
+                3,
+            ),
+            failure(
+                4,
+                4,
+                ShardFailureKind::HostRefusedOther,
+                "sector not found (2)",
+                4,
+            ),
+            failure(
+                5,
+                4,
+                ShardFailureKind::Unknown,
+                "proof validation failed",
+                5,
+            ),
+        ]));
+        let report = write_completed(&failures, 100, 1, &[]).unwrap();
+        assert_eq!(report.peak_refusals_per_slab, 5);
+        assert_eq!(report.peak_fund_refusals_per_slab, 2);
+        assert_eq!(report.peak_fund_slab_index, Some(4));
+        assert_eq!(report.fund_refusals_total, 2);
+        assert_eq!(report.failure_counts.transport, 1);
+        assert_eq!(report.failure_counts.host_refused_other, 1);
+        assert_eq!(report.failure_counts.unknown, 1);
+        assert_eq!(report.per_host.len(), 5);
+        assert!(report.valid, "{:?}", report.invalid_reasons);
+    }
+
+    #[test]
+    fn aborted_download_with_no_failures_is_not_valid() {
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = completed_context(0);
+        ctx.aborted = true;
+        ctx.download_completed = false;
+        let path = temp_report_path("aborted");
+        let report = write_shard_failures_report(
+            &path,
+            &failures,
+            &Arc::new(Mutex::new(Vec::new())),
+            Duration::from_secs(3),
+            1280,
+            &ctx,
+        )
+        .unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(report.peak_refusals_per_slab, 0);
+        assert_eq!(report.peak_fund_refusals_per_slab, 0);
+        assert!(!report.download_completed);
+        assert!(!report.valid);
+        assert!(report.invalid_reasons.iter().any(|r| r == "aborted"));
+        assert!(report.invalid_reasons.iter().any(|r| r == "incomplete"));
+        assert!(
+            report
+                .invalid_reasons
+                .iter()
+                .any(|r| r == "too_few_shards_attempted")
+        );
+        let err = probe_decision(&path, &report, Some("download failed: connection closed"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("download failed"), "{err}");
+        assert!(err.contains("aborted"), "{err}");
+    }
+
+    #[test]
+    fn aborted_download_with_fund_refusals_stays_invalid() {
+        let failures = Arc::new(Mutex::new(vec![
+            failure(
+                1,
+                0,
+                ShardFailureKind::OutOfFunds,
+                "not enough funds (5)",
+                1,
+            ),
+            failure(
+                2,
+                0,
+                ShardFailureKind::OutOfFunds,
+                "not enough funds (5)",
+                2,
+            ),
+        ]));
+        let mut ctx = completed_context(40);
+        ctx.aborted = true;
+        ctx.download_completed = false;
+        let path = temp_report_path("aborted-funds");
+        let report = write_shard_failures_report(
+            &path,
+            &failures,
+            &Arc::new(Mutex::new(Vec::new())),
+            Duration::from_secs(8),
+            10,
+            &ctx,
+        )
+        .unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(report.peak_fund_refusals_per_slab, 2);
+        assert!(!report.valid);
+        assert!(report.invalid_reasons.iter().any(|r| r == "aborted"));
+        assert!(probe_decision(&path, &report, None).is_err());
+    }
+
+    #[test]
+    fn transport_share_boundary() {
+        let four = repeat_transport(4);
+        let under = write_completed(&four, 96, 1, &[]).unwrap();
+        assert_eq!(under.shards_attempted, 100);
+        assert_eq!(under.failure_counts.transport, 4);
+        assert!(under.valid, "{:?}", under.invalid_reasons);
+
+        let five = repeat_transport(5);
+        let at_limit = write_completed(&five, 95, 1, &[]).unwrap();
+        assert_eq!(at_limit.shards_attempted, 100);
+        assert!(!at_limit.valid);
+        assert!(
+            at_limit
+                .invalid_reasons
+                .iter()
+                .any(|r| r == "too_many_transport_errors")
+        );
+        assert!(probe_decision(std::path::Path::new("report.json"), &at_limit, None).is_err());
+    }
+
+    #[test]
+    fn shard_attempt_floor_is_ten_per_slab() {
+        let none = Arc::new(Mutex::new(Vec::new()));
+        // Eight slabs need 80 attempts. Thirty attempts is only a few slabs.
+        let partial = write_completed(&none, 30, 8, &[]).unwrap();
+        assert_eq!(partial.limits.min_shards_attempted, 80);
+        assert!(!partial.valid);
+        assert_eq!(partial.exit_code, 1);
+        assert!(
+            partial
+                .invalid_reasons
+                .iter()
+                .any(|r| r == "too_few_shards_attempted")
+        );
+
+        let one_short = write_completed(&none, 79, 8, &[]).unwrap();
+        assert!(!one_short.valid);
+
+        let enough = write_completed(&none, 80, 8, &[]).unwrap();
+        assert!(enough.valid, "{:?}", enough.invalid_reasons);
+        assert_eq!(enough.exit_code, 0);
+        assert!(enough.download_completed);
+    }
+
+    #[test]
+    fn failed_slabs_invalidate_a_finished_run() {
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let report = write_completed(&failures, 80, 8, &[3]).unwrap();
+        assert_eq!(report.failed_slabs, vec![3]);
+        assert!(report.download_completed);
+        assert!(!report.valid);
+        assert_eq!(report.exit_code, 1);
+        assert!(report.invalid_reasons.iter().any(|r| r == "failed_slabs"));
+        assert!(probe_decision(std::path::Path::new("report.json"), &report, None).is_err());
+    }
+
+    #[test]
+    fn json_keeps_the_original_field_names() {
+        let failures = Arc::new(Mutex::new(vec![failure(
+            1,
+            0,
+            ShardFailureKind::OutOfFunds,
+            "not enough funds (5)",
+            1,
+        )]));
+        let path = temp_report_path("keys");
+        let report = write_shard_failures_report(
+            &path,
+            &failures,
+            &Arc::new(Mutex::new(Vec::new())),
+            Duration::from_secs(1),
+            1,
+            &completed_context(10),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+        assert_u64(&value, "download_duration_ms");
+        assert_u64(&value, "total_refusals");
+        assert_u64(&value, "distinct_hosts_refused");
+        assert_u64(&value, "peak_refusals_per_slab");
+        assert_u64(&value, "peak_slab_index");
+        assert!(value["cycle_buckets"].is_array(), "cycle_buckets");
+        assert!(value["events"].is_array(), "events");
+        assert_u64(&value, "total_slabs");
+        assert_eq!(value["total_slabs"], 1);
+        assert!(value["failed_slabs"].is_array(), "failed_slabs");
+        assert_eq!(value["failed_slabs"], serde_json::json!([]));
+        assert_u64(&value, "schema_version");
+        assert_eq!(value["schema_version"], 2);
+        assert!(value["started_at"].is_string(), "started_at");
+        assert!(value["finished_at"].is_string(), "finished_at");
+        assert!(value["object_key"].is_string(), "object_key");
+        assert_eq!(value["object_key"], "abc");
+        assert!(
+            value["download_completed"].is_boolean(),
+            "download_completed"
+        );
+        assert_eq!(value["download_completed"], true);
+        assert!(value["valid"].is_boolean(), "valid");
+        assert_eq!(value["valid"], true);
+        assert!(report.valid);
+        assert_eq!(value["exit_code"], 0);
+        assert!(value["invalid_reasons"].is_array(), "invalid_reasons");
+        assert_eq!(value["invalid_reasons"], serde_json::json!([]));
+        assert!(value["profile"].is_string(), "profile");
+        assert_eq!(value["profile"], "probe");
+        assert!(value.get("app_key").is_none());
+        match value.get("sdk_commit") {
+            None => assert!(report.sdk_commit.is_none()),
+            Some(commit) => {
+                let text = commit.as_str().expect("sdk_commit is a string");
+                assert!(!text.is_empty());
+                assert!(text.chars().all(|c| c.is_ascii_hexdigit()), "{text}");
+            }
+        }
+        assert_u64(&value, "shards_attempted");
+        assert_u64(&value, "shards_succeeded");
+        assert_u64(&value, "fund_refusals_total");
+        assert_u64(&value, "peak_fund_refusals_per_slab");
+        assert_u64(&value, "peak_fund_slab_index");
+        for key in ["out_of_funds", "transport", "host_refused_other", "unknown"] {
+            assert!(value["failure_counts"][key].is_u64(), "{key}");
+        }
+        assert!(value["per_host"].is_array(), "per_host");
+        assert!(value["per_host"][0]["host_key"].is_string());
+        assert!(value["per_host"][0]["transport"].is_u64());
+        assert!(value["per_host"][0].get("counts").is_none());
+        assert_u64(&value["limits"], "min_shards_attempted");
+        assert_eq!(value["limits"]["min_shards_per_slab"], MIN_SHARDS_PER_SLAB);
+        assert_u64(&value["limits"], "max_transport_failure_percent");
+
+        let event = &value["events"][0];
+        assert!(event["host_key"].is_string(), "host_key");
+        assert_u64(event, "shard_index");
+        assert_u64(event, "slab_index");
+        assert_u64(event, "since_download_start_ms");
+        assert_u64(event, "funding_cycle");
+        assert_u64(event, "elapsed_ms");
+        assert_eq!(event["error"], "not enough funds (5)");
+        assert_eq!(event["kind"], "out_of_funds");
+        let bucket = &value["cycle_buckets"][0];
+        assert_u64(bucket, "funding_cycle");
+        assert_u64(bucket, "refusal_count");
+        assert_u64(bucket, "distinct_hosts_refused");
+    }
+
+    #[test]
+    fn sdk_commit_is_omitted_when_the_build_has_none() {
+        assert_eq!(sdk_commit_from(None), None);
+        assert_eq!(sdk_commit_from(Some("")), None);
+        assert_eq!(sdk_commit_from(Some("   ")), None);
+        assert_eq!(
+            sdk_commit_from(Some("0123abcd")),
+            Some("0123abcd".to_string())
+        );
+    }
+
+    #[test]
+    fn profile_label_is_recorded_without_a_secret() {
+        let mut ctx = completed_context(10);
+        ctx.profile = "acct-label".to_string();
+        let path = temp_report_path("profile");
+        let report = write_shard_failures_report(
+            &path,
+            &Arc::new(Mutex::new(Vec::new())),
+            &Arc::new(Mutex::new(Vec::new())),
+            Duration::from_secs(1),
+            1,
+            &ctx,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(report.profile, "acct-label");
+        assert!(report.valid, "{:?}", report.invalid_reasons);
+        assert!(!text.contains("app_key"));
+        assert!(!text.contains("acct-label-secret"));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["profile"], "acct-label");
+    }
+
+    fn host_key(seed: u8) -> sia_core::signing::PublicKey {
+        sia_core::signing::PrivateKey::from_seed(&[seed; 32]).public_key()
+    }
+
+    fn failure(
+        seed: u8,
+        slab: usize,
+        kind: ShardFailureKind,
+        error: &str,
+        at_secs: u64,
+    ) -> (Duration, ShardFailure) {
+        (
+            Duration::from_secs(at_secs),
+            ShardFailure {
+                host_key: host_key(seed),
+                shard_index: 0,
+                slab_index: slab,
+                elapsed: Duration::from_millis(1),
+                error: error.to_string(),
+                kind,
+            },
+        )
+    }
+
+    fn completed_context(shards_succeeded: usize) -> ProbeContext {
+        ProbeContext {
+            started_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            finished_at: Utc.timestamp_opt(1_700_000_010, 0).unwrap(),
+            aborted: false,
+            download_completed: true,
+            shards_succeeded,
+            object_key: "abc".to_string(),
+            profile: "probe".to_string(),
+        }
+    }
+
+    fn assert_u64(value: &serde_json::Value, key: &str) {
+        assert!(
+            value[key].is_u64(),
+            "{key} should be a number, got {}",
+            value[key]
+        );
+    }
+
+    fn temp_report_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "shard_failures_{label}_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn write_completed(
+        failures: &Arc<Mutex<Vec<(Duration, ShardFailure)>>>,
+        shards_succeeded: usize,
+        total_slabs: usize,
+        failed_slabs: &[usize],
+    ) -> Result<ShardFailuresReport, Box<dyn Error>> {
+        let path = temp_report_path("case");
+        let slabs = Arc::new(Mutex::new(
+            failed_slabs
+                .iter()
+                .map(|slab_index| SlabFailure {
+                    slab_index: *slab_index,
+                    error: "slab failed".into(),
+                })
+                .collect(),
+        ));
+        let report = write_shard_failures_report(
+            &path,
+            failures,
+            &slabs,
+            Duration::from_secs(60),
+            total_slabs,
+            &completed_context(shards_succeeded),
+        );
+        std::fs::remove_file(&path).ok();
+        report
+    }
+
+    fn repeat_transport(n: usize) -> Arc<Mutex<Vec<(Duration, ShardFailure)>>> {
+        Arc::new(Mutex::new(
+            (0..n)
+                .map(|i| {
+                    failure(
+                        (i % 7) as u8 + 1,
+                        i,
+                        ShardFailureKind::Transport,
+                        "rhp4 error: transport error: no endpoint",
+                        i as u64,
+                    )
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -1086,9 +1831,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 download_options,
                 host_summary,
                 shard_failures_report,
+                &cli.profile,
             )
-            .await;
-            Ok(())
+            .await
         }
         Command::Download {
             object_key,
@@ -1111,6 +1856,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 output,
                 shard_failures_report,
                 continue_on_slab_failure,
+                &cli.profile,
             )
             .await
         }

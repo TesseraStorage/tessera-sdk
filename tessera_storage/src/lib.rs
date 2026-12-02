@@ -56,8 +56,13 @@ mod hosts;
 mod object_encryption;
 mod rhp4;
 mod sdk;
+mod shard_failure_kind;
 mod slabs;
 mod upload;
+
+#[cfg(test)]
+#[path = "../build_support/git_commit.rs"]
+mod git_commit_paths;
 
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
@@ -92,6 +97,9 @@ pub use hooks::{
     AgentHooks, DownloadCompleteEvent, UploadCompleteEvent, WriteFailedEvent, WriteFailureStage,
 };
 pub use hosts::{QueueError, RPCError};
+pub use shard_failure_kind::{
+    ShardFailureKind, classify_rpc_error, classify_shard_failure_message,
+};
 pub use slabs::{
     Object, ObjectEvent, PinnedSlab, SealedObject, SealedObjectError, Sector, Slab, SlabVersion,
 };
@@ -353,11 +361,16 @@ pub struct ShardFailure {
     pub slab_index: usize,
     pub elapsed: Duration,
     /// `Display` of the underlying `DownloadError` for this one shard
-    /// attempt (e.g. an RHP4 error, a 60s timeout). Not further
-    /// structured/typed because `DownloadError`'s variants aren't `Clone`
-    /// (see the comment on `Download::errored`) and we don't want to force
-    /// that constraint onto every variant just to support this callback.
+    /// attempt (e.g. an RHP4 error, a 60s timeout). The string stays
+    /// unstructured because `DownloadError`'s variants aren't `Clone`
+    /// (see the comment on `Download::errored`). [`ShardFailure::kind`] is
+    /// the classified reason, taken from the error value before it is
+    /// stringified.
     pub error: String,
+    /// Classified reason for `error`. Fund exhaustion is
+    /// [`ShardFailureKind::OutOfFunds`]; connectivity, other host
+    /// rejections, and unrecognized errors are separate.
+    pub kind: ShardFailureKind,
 }
 
 /// Options for configuring a download.

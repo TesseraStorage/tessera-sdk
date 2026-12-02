@@ -65,10 +65,12 @@ impl Client {
     }
 
     /// Makes `read_sector` fail every call for the given hosts with a fixed
-    /// "insufficient funds" style error, simulating a host refusing a shard
-    /// read because the account's balance on it is depleted. Used to test
-    /// the `ShardFailure` callback path (substitution onto a different
-    /// shard/host within the same slab) end-to-end.
+    /// "insufficient funds" error, simulating a host refusing a shard read
+    /// because the account's balance on it is depleted. The text is carried
+    /// on the transport variant; `classify_rpc_error` still treats that
+    /// wording as account exhaustion. Used to test the `ShardFailure`
+    /// callback path (substitution onto a different shard/host within the
+    /// same slab) end-to-end.
     #[allow(dead_code)] // used in tests
     pub fn set_failing_read_hosts(&self, hosts: impl IntoIterator<Item = PublicKey>) {
         let mut failing = self.failing_read_hosts.write().unwrap();

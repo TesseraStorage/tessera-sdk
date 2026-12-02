@@ -15,6 +15,7 @@ use crate::time::{Duration, Elapsed, Instant, sleep};
 use crate::{
     AppKey, DownloadOptions, Hash256, Object, Sector, ShardFailure, ShardFailureCallback,
     ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
+    classify_rpc_error,
 };
 use bytes::{Buf, Bytes};
 use log::debug;
@@ -224,6 +225,7 @@ impl SlabRecovery<AwaitingRecovery> {
         })
     }
 
+    #[rustfmt::skip]
     fn recover_shard(
         &self,
         task: SectorTask,
@@ -259,12 +261,16 @@ impl SlabRecovery<AwaitingRecovery> {
                 .await;
             let elapsed = start.elapsed();
             controller.record(permit, elapsed, result.is_ok());
-            let data = result.map_err(|e| ShardFailure {
-                host_key,
-                shard_index,
-                slab_index,
-                elapsed,
-                error: DownloadError::from(e).to_string(),
+            let data = result.map_err(|e| {
+                let kind = classify_rpc_error(&e);
+                ShardFailure {
+                    host_key,
+                    shard_index,
+                    slab_index,
+                    elapsed,
+                    error: DownloadError::from(e).to_string(),
+                    kind,
+                }
             })?;
             debug!(
                 "slab {} shard {} recovered from {} in {:?}",
@@ -1527,6 +1533,13 @@ mod test {
                 "expected the mock transport's error text to propagate, got: {}",
                 failure.error
             );
+            assert_eq!(
+                failure.kind,
+                crate::ShardFailureKind::OutOfFunds,
+                "the mock's insufficient-funds wording is account exhaustion, got {} ({})",
+                failure.kind.as_str(),
+                failure.error
+            );
         }
         // every failing host must show up at least once (each is tried
         // exactly once per slab, since a shard's host is fixed at upload
@@ -1543,7 +1556,94 @@ mod test {
         assert!(min_shards <= 25, "test assumption: 25 healthy hosts remain");
     }
 
+    /// A slab that cannot reach `min_shards` aborts the download. The shard
+    /// failures that caused the abort are still delivered and classified, so
+    /// the run is not an empty success.
+    #[sia_core_derive::cross_target_test]
+    async fn aborted_download_reports_out_of_funds_failures() {
+        let upload_options = UploadOptions::default();
+        let optimal_data_size = upload_options.optimal_data_size();
+
+        let transport = mock::Client::new();
+        let hosts = Hosts::new(Client::Mock(transport.clone()));
+        hosts.update(
+            (0..60)
+                .map(|_| Host {
+                    public_key: PrivateKey::from_seed(&rand::random()).public_key(),
+                    addresses: vec![NetAddress {
+                        protocol: sia_core::types::v2::Protocol::QUIC,
+                        address: "localhost:1234".to_string(),
+                    }],
+                    country_code: "US".to_string(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    good_for_upload: true,
+                })
+                .collect(),
+            true,
+        );
+        let mut data = BytesMut::zeroed(optimal_data_size);
+        rand::rng().fill_bytes(&mut data);
+        let data = data.freeze();
+        let app_key = Arc::new(AppKey::import(rand::random()));
+
+        let obj = upload_object(
+            hosts.clone(),
+            app_key.clone(),
+            Object::default(),
+            Cursor::new(data),
+            upload_options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj.slabs().len(), 1, "expected a single slab for this test");
+
+        // 21 of 30 sector hosts fail, leaving 9, which is below min_shards.
+        let failing_hosts: Vec<_> = obj.slabs()[0]
+            .sectors
+            .iter()
+            .take(21)
+            .map(|s| s.host_key)
+            .collect();
+        transport.set_failing_read_hosts(failing_hosts.iter().copied());
+
+        let failures: Arc<std::sync::Mutex<Vec<ShardFailure>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failures_clone = failures.clone();
+        let opts = DownloadOptions::default().on_shard_failed(move |f: ShardFailure| {
+            failures_clone.lock().unwrap().push(f);
+        });
+
+        let mut discard = Vec::new();
+        let mut download = Download::new(&obj, hosts, app_key, opts).unwrap();
+        let err = tokio::io::copy(&mut download, &mut discard).await;
+        assert!(
+            err.is_err(),
+            "the download must abort when the slab cannot reach min_shards"
+        );
+
+        let failures = failures.lock().unwrap();
+        assert!(
+            !failures.is_empty(),
+            "an aborted download must still report the shard failures that caused it"
+        );
+        for failure in failures.iter() {
+            assert!(
+                failing_hosts.contains(&failure.host_key),
+                "only the hosts configured to fail should be reported"
+            );
+            assert_eq!(
+                failure.kind,
+                crate::ShardFailureKind::OutOfFunds,
+                "mock fund exhaustion on an aborted download was {}, error {}",
+                failure.kind.as_str(),
+                failure.error
+            );
+        }
+    }
+
     #[tokio::test]
+    #[rustfmt::skip]
     async fn test_continue_on_slab_failure() {
         let upload_options = UploadOptions::default();
         let optimal_data_size = upload_options.optimal_data_size();
