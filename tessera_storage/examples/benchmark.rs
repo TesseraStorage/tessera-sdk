@@ -1581,7 +1581,7 @@ mod shard_failures_report_tests {
         assert!(value["failed_slabs"].is_array(), "failed_slabs");
         assert_eq!(value["failed_slabs"], serde_json::json!([]));
         assert_u64(&value, "schema_version");
-        assert_eq!(value["schema_version"], SHARD_FAILURES_SCHEMA_VERSION);
+        assert_eq!(value["schema_version"], 2);
         assert!(value["started_at"].is_string(), "started_at");
         assert!(value["finished_at"].is_string(), "finished_at");
         assert!(value["object_key"].is_string(), "object_key");

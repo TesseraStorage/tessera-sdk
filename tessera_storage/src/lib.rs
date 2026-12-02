@@ -60,6 +60,10 @@ mod shard_failure_kind;
 mod slabs;
 mod upload;
 
+#[cfg(test)]
+#[path = "../build_support/git_commit.rs"]
+mod git_commit_paths;
+
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 

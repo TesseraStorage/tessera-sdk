@@ -1,25 +1,17 @@
+#[path = "build_support/git_commit.rs"]
+mod git_commit;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::path::Path::new(".git/HEAD").exists() {
-        println!("cargo:rerun-if-changed=.git/HEAD");
+    // Paths come from `git rev-parse --git-path`, so they resolve when .git
+    // is at the repository root rather than beside this package. If git
+    // cannot answer, sdk_commit is left unset and the report omits it.
+    if let Some(paths) = git_commit::rerun_paths() {
+        for path in paths {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
-    // The benchmark report records this when git can answer. A missing git
-    // checkout leaves the variable unset, and the report omits `sdk_commit`.
-    let Ok(output) = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-    else {
-        return;
-    };
-    if !output.status.success() {
-        return;
+    if let Some(commit) = git_commit::head_commit() {
+        println!("cargo:rustc-env=TESSERA_SDK_GIT_COMMIT={commit}");
     }
-    let Ok(commit) = String::from_utf8(output.stdout) else {
-        return;
-    };
-    let commit = commit.trim();
-    if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return;
-    }
-    println!("cargo:rustc-env=TESSERA_SDK_GIT_COMMIT={commit}");
 }
