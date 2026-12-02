@@ -43,6 +43,8 @@ jobs:
         run: cargo build --benches --features=mock
       - name: Test
         run: cargo test --all-features
+      - name: Test shard-failure probe
+        run: cargo test --all-features --example benchmark
       - name: Check feature combinations
         run: |
           cargo check -p tessera_storage --all-targets
