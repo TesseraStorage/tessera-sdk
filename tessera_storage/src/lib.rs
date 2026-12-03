@@ -412,6 +412,33 @@ pub struct DownloadOptions {
     /// is set. A slab split across multiple chunks may fire more than once
     /// for the same `slab_index`.
     pub slab_failed: Option<SlabFailureCallback>,
+
+    // -- Tuning knobs below. All default to the SDK's built-in constants
+    // when unset; exposed for benchmarking/testing, not meant to be tuned
+    // in normal production use. --
+    /// Starting number of concurrent in-flight shard reads per slab
+    /// recovery, before the adaptive controller adjusts it. Defaults to 8.
+    pub initial_inflight: Option<usize>,
+    /// Floor the adaptive inflight controller will not go below. Defaults to 1.
+    pub min_inflight: Option<usize>,
+    /// How many chunks ahead of the read head are allowed to start racing
+    /// a slow host with a second request. Defaults to 3.
+    pub race_window: Option<usize>,
+    /// Multiplier on the estimated read time before a chunk starts racing
+    /// a slow host with a second request. Defaults to 1.5.
+    pub race_factor: Option<f64>,
+    /// How many extra candidate shards (beyond `min_shards`) a slab
+    /// recovery starts downloading up front, expressed as a multiplier on
+    /// `min_shards`. Defaults to 1.5 (i.e. `min_shards * 3 / 2`).
+    pub overprovision_factor: Option<f64>,
+    /// Per-shard-read RPC timeout. Defaults to 60 seconds.
+    pub shard_read_timeout: Option<Duration>,
+    /// Initial per-chunk size in bytes used for the first chunk of each
+    /// slab (then doubles up to `max_chunk_size`). Defaults to 32 KiB.
+    pub initial_chunk_size: Option<usize>,
+    /// Upper bound on per-chunk size in bytes that chunk sizing doubles
+    /// up to. Defaults to 1 MiB.
+    pub max_chunk_size: Option<usize>,
 }
 
 impl DownloadOptions {
@@ -1901,8 +1928,14 @@ mod test {
         let download_progress = download_progress.lock().unwrap();
         // the chunk size ramps, so chunks per slab isn't uniform; replay the
         // same iterator the downloader uses to count them.
-        let total_chunks =
-            crate::download::ChunkIter::new(obj.slabs().to_vec(), 0, data_size as u64).count();
+        let total_chunks = crate::download::ChunkIter::new(
+            obj.slabs().to_vec(),
+            0,
+            data_size as u64,
+            1 << 15,
+            1 << 20,
+        )
+        .count();
         let expected_total = total_chunks * min_shards;
         let actual_total: usize = download_progress.values().sum();
         assert_eq!(

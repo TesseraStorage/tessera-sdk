@@ -158,10 +158,20 @@ struct SlabRecovery<State> {
     offset: usize,
     length: usize,
 
+    /// See [`crate::DownloadOptions::race_window`]. Defaults to [`RACE_WINDOW`].
+    race_window: usize,
+    /// See [`crate::DownloadOptions::race_factor`]. Defaults to [`RACE_FACTOR`].
+    race_factor: f64,
+    /// See [`crate::DownloadOptions::overprovision_factor`]. Defaults to 1.5.
+    overprovision_factor: f64,
+    /// See [`crate::DownloadOptions::shard_read_timeout`]. Defaults to 60s.
+    read_timeout: Duration,
+
     state: State,
 }
 
 impl SlabRecovery<AwaitingRecovery> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         client: Hosts,
         controller: Arc<InflightController>,
@@ -170,6 +180,10 @@ impl SlabRecovery<AwaitingRecovery> {
         seq: usize,
         popped: watch::Sender<usize>,
         funds_excluded: FundsExcluded,
+        race_window: usize,
+        race_factor: f64,
+        overprovision_factor: f64,
+        read_timeout: Duration,
     ) -> Result<Self, DownloadError> {
         if slab.slab.min_shards == 0 {
             return Err(DownloadError::InvalidSlab(
@@ -245,6 +259,10 @@ impl SlabRecovery<AwaitingRecovery> {
             encryption_key: slab.slab.encryption_key,
             offset: slab.slab.offset as usize,
             length: slab.slab.length as usize,
+            race_window,
+            race_factor,
+            overprovision_factor,
+            read_timeout,
             state: AwaitingRecovery {
                 sectors,
                 total_shards,
@@ -270,6 +288,7 @@ impl SlabRecovery<AwaitingRecovery> {
         let slab_index = self.slab_index;
         let host_key = task.sector.host_key;
         let shard_index = task.shard_index;
+        let read_timeout = self.read_timeout;
         async move {
             // Hold the inflight reservation for the duration of the RPC. The
             // guard was created by the caller before spawning so the load is
@@ -286,7 +305,7 @@ impl SlabRecovery<AwaitingRecovery> {
                     sector_offset,
                     sector_length,
                     // long to handle slow hosts, racing will ensure we don't waste time unnecessarily
-                    Duration::from_secs(60),
+                    read_timeout,
                 )
                 .await;
             let elapsed = start.elapsed();
@@ -343,10 +362,12 @@ impl SlabRecovery<AwaitingRecovery> {
         let race_timeout = self
             .client
             .read_estimate(shard_length as u32)
-            .mul_f64(RACE_FACTOR);
+            .mul_f64(self.race_factor);
 
         // overprovision the recovery to reduce tail latency from slow hosts
-        let spawn_shards = (min_shards * 3 / 2).min(sectors.len());
+        let spawn_shards = ((min_shards as f64 * self.overprovision_factor).ceil() as usize)
+            .max(min_shards)
+            .min(sectors.len());
         for i in 0..spawn_shards {
             let (task, inflight) = sectors
                 .pop_front()
@@ -357,7 +378,7 @@ impl SlabRecovery<AwaitingRecovery> {
             );
         }
         let mut recovered_shards: usize = 0;
-        let mut eligible = seq < popped_rx.borrow_and_update().saturating_add(RACE_WINDOW);
+        let mut eligible = seq < popped_rx.borrow_and_update().saturating_add(self.race_window);
         let mut last_event = Instant::now();
 
         loop {
@@ -382,6 +403,10 @@ impl SlabRecovery<AwaitingRecovery> {
                                     encryption_key: self.encryption_key,
                                     offset: self.offset,
                                     length: self.length,
+                                    race_window: self.race_window,
+                                    race_factor: self.race_factor,
+                                    overprovision_factor: self.overprovision_factor,
+                                    read_timeout: self.read_timeout,
                                     state: ShardsRecovered {
                                         shard_offset,
                                         shards,
@@ -436,7 +461,7 @@ impl SlabRecovery<AwaitingRecovery> {
                         join_set_spawn!(&mut shard_tasks, self.recover_shard(task, inflight, shard_offset, shard_length));
                     }
                 },
-                _ = popped_rx.wait_for(|popped| seq < popped.saturating_add(RACE_WINDOW)), if !eligible => {
+                _ = popped_rx.wait_for(|popped| seq < popped.saturating_add(self.race_window)), if !eligible => {
                     eligible = true;
                 },
             }
@@ -472,6 +497,10 @@ impl SlabRecovery<ShardsRecovered> {
             encryption_key: self.encryption_key,
             offset: self.offset,
             length: self.length,
+            race_window: self.race_window,
+            race_factor: self.race_factor,
+            overprovision_factor: self.overprovision_factor,
+            read_timeout: self.read_timeout,
             state: SlabDecoded { data_shards },
         })
     }
@@ -505,10 +534,17 @@ pub(crate) struct ChunkIter {
     object_offset: u64,
     remaining: u64,
     chunk_size: usize,
+    max_chunk_size: usize,
 }
 
 impl ChunkIter {
-    pub(crate) fn new(slabs: Vec<Slab>, offset: u64, length: u64) -> Self {
+    pub(crate) fn new(
+        slabs: Vec<Slab>,
+        offset: u64,
+        length: u64,
+        initial_chunk_size: usize,
+        max_chunk_size: usize,
+    ) -> Self {
         // the absolute offset into the object's logical stream, before the
         // walk below consumes `offset` down to a within-slab remainder.
         let object_offset = offset;
@@ -528,7 +564,8 @@ impl ChunkIter {
             offset,
             object_offset,
             remaining: length,
-            chunk_size: INITIAL_CHUNK_SIZE,
+            chunk_size: initial_chunk_size,
+            max_chunk_size,
         }
     }
 }
@@ -555,7 +592,7 @@ impl Iterator for ChunkIter {
             self.slab_idx += 1;
         }
         self.remaining -= slab_length;
-        self.chunk_size = self.chunk_size.saturating_mul(2).min(MAX_CHUNK_SIZE);
+        self.chunk_size = self.chunk_size.saturating_mul(2).min(self.max_chunk_size);
 
         let mut chunk = slab.clone();
         chunk.offset = slab_offset as u32;
@@ -604,6 +641,13 @@ pub struct Download {
     /// See [`FundsExcluded`]. Owned here so it lives for the whole
     /// download and is shared into every `SlabRecovery` it spawns.
     funds_excluded: FundsExcluded,
+
+    // Per-shard-recovery tuning, forwarded into every `SlabRecovery` this
+    // download spawns. See the matching `DownloadOptions` fields for docs.
+    race_window: usize,
+    race_factor: f64,
+    overprovision_factor: f64,
+    read_timeout: Duration,
 
     // Set by `notify_on_complete` when an agent hook is attached.
     pub(crate) completion: Option<Completion>,
@@ -750,6 +794,10 @@ impl Download {
             seq,
             self.popped.clone(),
             self.funds_excluded.clone(),
+            self.race_window,
+            self.race_factor,
+            self.overprovision_factor,
+            self.read_timeout,
         );
         self.queue
             .push_back(AbortOnDropHandle::new(maybe_spawn!(async move {
@@ -858,13 +906,23 @@ impl Download {
         let max_buffered_chunks = options
             .max_buffered_chunks
             .unwrap_or_else(default_chunks_in_memory);
+        let initial_inflight = options.initial_inflight.unwrap_or(INITIAL_INFLIGHT);
+        let min_inflight = options.min_inflight.unwrap_or(MIN_INFLIGHT);
         let controller = Arc::new(InflightController::new(
-            INITIAL_INFLIGHT,
-            MIN_INFLIGHT,
+            initial_inflight,
+            min_inflight,
             max_buffered_chunks,
             scale,
         ));
-        let chunk_iter = ChunkIter::new(slabs, options.offset, remaining);
+        let initial_chunk_size = options.initial_chunk_size.unwrap_or(INITIAL_CHUNK_SIZE);
+        let max_chunk_size = options.max_chunk_size.unwrap_or(MAX_CHUNK_SIZE);
+        let chunk_iter = ChunkIter::new(
+            slabs,
+            options.offset,
+            remaining,
+            initial_chunk_size,
+            max_chunk_size,
+        );
         let mut download = Self {
             hosts,
             account_key,
@@ -881,6 +939,10 @@ impl Download {
             continue_on_slab_failure: options.continue_on_slab_failure,
             slab_failed: options.slab_failed,
             funds_excluded: Arc::new(Mutex::new(HashMap::new())),
+            race_window: options.race_window.unwrap_or(RACE_WINDOW),
+            race_factor: options.race_factor.unwrap_or(RACE_FACTOR),
+            overprovision_factor: options.overprovision_factor.unwrap_or(1.5),
+            read_timeout: options.shard_read_timeout.unwrap_or(Duration::from_secs(60)),
             completion: None,
         };
         download.refill();
@@ -1246,6 +1308,10 @@ mod test {
                 0,
                 watch::channel(0).0,
                 Arc::new(Mutex::new(HashMap::new())),
+                RACE_WINDOW,
+                RACE_FACTOR,
+                1.5,
+                Duration::from_secs(60),
             )
             .unwrap()
             .recover_shards(None, None)
@@ -1308,6 +1374,10 @@ mod test {
             0,
             watch::channel(0).0,
             Arc::new(Mutex::new(HashMap::new())),
+            RACE_WINDOW,
+            RACE_FACTOR,
+            1.5,
+            Duration::from_secs(60),
         )
         .err()
         .expect("unreachable hosts should fail before any read");
@@ -1394,6 +1464,10 @@ mod test {
             0,
             watch::channel(0).0,
             Arc::new(Mutex::new(HashMap::new())),
+            RACE_WINDOW,
+            RACE_FACTOR,
+            1.5,
+            Duration::from_secs(60),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1473,7 +1547,14 @@ mod test {
         // the chunk size ramps, so chunks per slab isn't uniform; replay the
         // same iterator the downloader uses to count them. each chunk recovers
         // min_shards shards independently.
-        let total_chunks = ChunkIter::new(obj.slabs().to_vec(), 0, data_size as u64).count();
+        let total_chunks = ChunkIter::new(
+            obj.slabs().to_vec(),
+            0,
+            data_size as u64,
+            INITIAL_CHUNK_SIZE,
+            MAX_CHUNK_SIZE,
+        )
+        .count();
         let expected_total = total_chunks * min_shards;
         assert_eq!(
             events.len(),
@@ -1902,6 +1983,10 @@ mod test {
             RACE_WINDOW, // first chunk outside the window
             watch::channel(0).0,
             Arc::new(Mutex::new(HashMap::new())),
+            RACE_WINDOW,
+            RACE_FACTOR,
+            1.5,
+            Duration::from_secs(60),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1931,6 +2016,10 @@ mod test {
             0,
             watch::channel(0).0,
             Arc::new(Mutex::new(HashMap::new())),
+            RACE_WINDOW,
+            RACE_FACTOR,
+            1.5,
+            Duration::from_secs(60),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1969,6 +2058,10 @@ mod test {
             RACE_WINDOW,
             popped_tx,
             Arc::new(Mutex::new(HashMap::new())),
+            RACE_WINDOW,
+            RACE_FACTOR,
+            1.5,
+            Duration::from_secs(60),
         )
         .unwrap()
         .recover_shards(None, None)
