@@ -870,6 +870,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -959,6 +960,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1052,6 +1054,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1112,6 +1115,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1193,6 +1197,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1285,6 +1290,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1350,6 +1356,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1420,6 +1427,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1488,6 +1496,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1589,6 +1598,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1672,6 +1682,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1719,6 +1730,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1762,6 +1774,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: i < 10,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1804,6 +1817,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,

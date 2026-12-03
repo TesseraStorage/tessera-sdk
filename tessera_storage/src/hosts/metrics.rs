@@ -1,6 +1,8 @@
 use std::fmt::Display;
 use std::ops::Deref;
 
+use sia_core::types::Currency;
+
 use crate::time::Duration;
 
 #[derive(Debug, Default, Clone)]
@@ -131,7 +133,10 @@ impl HostMetric {
     }
 }
 
-/// Score for picking the next upload host. Higher is better.
+/// Score for picking the next upload host. Higher is better. Unchanged
+/// by the download-side price-ranking prototype -- deliberately kept
+/// separate from [`HostScore`] so that work stays scoped to download
+/// candidate ordering only.
 ///
 /// Sort order:
 /// 1. Lower `failure_rate` wins.
@@ -144,13 +149,13 @@ impl HostMetric {
 ///    fast host can lose to an idle slower one, while a genuinely much
 ///    faster host still wins even when serving a few shards.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HostScore {
+pub(crate) struct UploadScore {
     failure_rate: i64,
     throughput: Option<TransferRate>,
     inflight: usize,
 }
 
-impl HostScore {
+impl UploadScore {
     pub(super) fn new(metric: &HostMetric, inflight: usize) -> Self {
         Self {
             failure_rate: metric.failure_rate.rate(),
@@ -161,6 +166,71 @@ impl HostScore {
 
     pub(crate) fn weighted_throughput(&self) -> Option<TransferRate> {
         self.throughput.map(|t| t / (self.inflight as f64 + 1.0))
+    }
+}
+
+impl PartialEq for UploadScore {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for UploadScore {}
+
+impl Ord for UploadScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Lower failure_rate is better (so invert here for max-comparison).
+        match other.failure_rate.cmp(&self.failure_rate) {
+            std::cmp::Ordering::Equal => match (self.throughput, other.throughput) {
+                (None, None) => other.inflight.cmp(&self.inflight),
+                // discovery: unsampled outranks sampled
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(_), Some(_)) => self
+                    .weighted_throughput()
+                    .unwrap()
+                    .total_cmp(&other.weighted_throughput().unwrap()),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for UploadScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Score for picking the next download host. Higher is better.
+///
+/// Sort order:
+/// 1. Lower `failure_rate` wins.
+/// 2. Lower `rank` wins (cheaper egress cost first, continuous/flat --
+///    there are no tiers). `rank` is an opaque value from indexd; nothing
+///    about its name or shape identifies it as a price to callers.
+/// 3. A host with no `rank` data (never scanned) sorts last among
+///    otherwise-equal hosts, same precedence as "no data" elsewhere in
+///    this file.
+///
+/// Deliberately has no throughput/inflight term at all: Tessera's own
+/// host screening already filters out unusable hosts before they are
+/// ever offered as download candidates, and a too-slow cheap host is
+/// handled dynamically by the download path's race/hedge timeout rather
+/// than by this static sort. See [`UploadScore`] for the (unchanged)
+/// upload-side scoring this intentionally does not share a type with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostScore {
+    failure_rate: i64,
+    rank: Option<Currency>,
+}
+
+impl HostScore {
+    pub(super) fn new(metric: &HostMetric, rank: Option<Currency>) -> Self {
+        Self {
+            failure_rate: metric.failure_rate.rate(),
+            rank,
+        }
     }
 }
 
@@ -176,15 +246,13 @@ impl Ord for HostScore {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Lower failure_rate is better (so invert here for max-comparison).
         match other.failure_rate.cmp(&self.failure_rate) {
-            std::cmp::Ordering::Equal => match (self.throughput, other.throughput) {
-                (None, None) => other.inflight.cmp(&self.inflight),
-                // discovery: unsampled outranks sampled
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(_), Some(_)) => self
-                    .weighted_throughput()
-                    .unwrap()
-                    .total_cmp(&other.weighted_throughput().unwrap()),
+            std::cmp::Ordering::Equal => match (self.rank, other.rank) {
+                (None, None) => std::cmp::Ordering::Equal,
+                // No rank data sorts last.
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                // Lower rank (cheaper) wins -- invert for max-comparison.
+                (Some(a), Some(b)) => b.cmp(&a),
             },
             ord => ord,
         }
@@ -407,8 +475,9 @@ mod test {
 
     #[sia_core_derive::cross_target_test]
     fn test_host_metric_ordering() {
-        // Sorting a list of HostMetric by HostScore (inflight=0) should
-        // descend by failure_rate then by throughput.
+        // Sorting a list of HostMetric by HostScore (rank=None for all) should
+        // descend by failure_rate -- rank is None for every host here so it
+        // can't be the differentiator.
         let mut hosts = vec![
             HostMetric::default(),
             HostMetric::default(),
@@ -424,7 +493,7 @@ mod test {
             hosts[1].failure_rate.add_sample(true);
         }
         // Sort by HostScore ascending; reverse to get desc.
-        hosts.sort_by(|a, b| HostScore::new(a, 0).cmp(&HostScore::new(b, 0)));
+        hosts.sort_by(|a, b| HostScore::new(a, None).cmp(&HostScore::new(b, None)));
         let rates = hosts
             .into_iter()
             .rev()
@@ -434,70 +503,39 @@ mod test {
             rates.is_sorted(),
             "hosts should be sorted by failure rate desc"
         );
-
-        let mut hosts = vec![
-            HostMetric::default(),
-            HostMetric::default(),
-            HostMetric::default(),
-        ];
-        hosts[0]
-            .rpc_write_avg
-            .add_sample(Transfer::new(100, Duration::from_secs(1)).rate());
-        hosts[1]
-            .rpc_write_avg
-            .add_sample(Transfer::new(1000, Duration::from_secs(1)).rate());
-        hosts[2]
-            .rpc_write_avg
-            .add_sample(Transfer::new(500, Duration::from_secs(1)).rate());
-        hosts.sort_by(|a, b| HostScore::new(a, 0).cmp(&HostScore::new(b, 0)));
-        let rates = hosts
-            .into_iter()
-            .rev()
-            .map(|h| h.rpc_write_avg.avg())
-            .collect::<Vec<_>>();
-        assert!(
-            rates.is_sorted_by(|a, b| a >= b),
-            "hosts should be sorted by rpc write avg desc"
-        );
     }
 
     #[sia_core_derive::cross_target_test]
     fn test_host_ranking() {
         // End-to-end host ranking via HostScore at the metric layer.
-        // All-unsampled, all-equal: HostScore::new with inflight=0 is the
-        // pure-quality ranking and ties for hosts with no samples.
-        let unsampled_a = HostScore::new(&HostMetric::default(), 0);
-        let unsampled_b = HostScore::new(&HostMetric::default(), 0);
-        assert_eq!(unsampled_a.cmp(&unsampled_b), std::cmp::Ordering::Equal);
+        // All-unranked, all-equal failure rate: ties.
+        let unranked_a = HostScore::new(&HostMetric::default(), None);
+        let unranked_b = HostScore::new(&HostMetric::default(), None);
+        assert_eq!(unranked_a.cmp(&unranked_b), std::cmp::Ordering::Equal);
 
-        // Sample one host: unsampled now outranks it (discovery preference).
-        let sampled_slow = {
-            let mut m = HostMetric::default();
-            m.add_write_sample(Transfer::new(100, Duration::from_secs(1)));
-            m
-        };
-        let sampled_slow_score = HostScore::new(&sampled_slow, 0);
+        // A host with rank data outranks one without (missing sorts last).
+        let ranked = HostScore::new(&HostMetric::default(), Some(Currency::from(100u128)));
         assert!(
-            unsampled_a > sampled_slow_score,
-            "unsampled should outrank sampled (discovery)",
+            ranked > unranked_a,
+            "ranked host should outrank unranked (missing data sorts last)",
         );
 
-        // Among sampled, faster wins.
-        let sampled_fast = {
-            let mut m = HostMetric::default();
-            m.add_read_sample(Transfer::new(1000, Duration::from_secs(1)));
-            m
-        };
-        let sampled_fast_score = HostScore::new(&sampled_fast, 0);
-        assert!(sampled_fast_score > sampled_slow_score);
+        // Among ranked hosts, cheaper (lower rank) wins.
+        let cheap = HostScore::new(&HostMetric::default(), Some(Currency::from(10u128)));
+        let expensive = HostScore::new(&HostMetric::default(), Some(Currency::from(1000u128)));
+        assert!(cheap > expensive, "cheaper host should outrank pricier one");
 
-        // Failure trumps throughput.
-        let failing_fast = {
-            let mut m = sampled_fast.clone();
+        // Failure rate trumps rank: a failing cheap host loses to a healthy
+        // expensive one.
+        let failing_cheap_metric = {
+            let mut m = HostMetric::default();
             m.add_failure();
             m
         };
-        let failing_fast_score = HostScore::new(&failing_fast, 0);
-        assert!(failing_fast_score < sampled_slow_score);
+        let failing_cheap = HostScore::new(&failing_cheap_metric, Some(Currency::from(10u128)));
+        assert!(
+            expensive > failing_cheap,
+            "failure rate should trump rank ordering",
+        );
     }
 }

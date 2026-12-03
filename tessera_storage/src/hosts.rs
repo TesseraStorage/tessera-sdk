@@ -8,13 +8,13 @@ use log::debug;
 use serde::{Deserialize, Serialize};
 use sia_core::rhp4::{HostPrices, SECTOR_SIZE};
 use sia_core::signing::{PrivateKey, PublicKey};
-use sia_core::types::Hash256;
 use sia_core::types::v2::NetAddress;
+use sia_core::types::{Currency, Hash256};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::hosts::metrics::{HostMetric, HostScore, RPCAverage, Transfer};
+use crate::hosts::metrics::{HostMetric, HostScore, RPCAverage, Transfer, UploadScore};
 use crate::rhp4::{Client, HostEndpoint, Transport};
 use crate::time::{Duration, Elapsed, Instant, timeout};
 use crate::{AttemptStartedCallback, WriteAttempt};
@@ -39,12 +39,19 @@ pub struct Host {
     pub longitude: f64,
     /// Whether the host is currently suitable for uploading data.
     pub good_for_upload: bool,
+    /// An opaque continuous ranking signal for ordering candidate hosts at
+    /// download time (lower is preferred). Sourced from indexd's additive
+    /// `rank` field on `GET /objects/:key/hosts` -- deliberately named and
+    /// shaped so nothing here identifies it as a price to callers. `None`
+    /// means the host has no ranking data yet (never scanned).
+    pub rank: Option<Currency>,
 }
 
 #[derive(Debug)]
 struct HostInfo {
     addresses: Vec<NetAddress>,
     good_for_upload: bool,
+    rank: Option<Currency>,
     /// Number of upload RPCs currently in flight to this host. The guard
     /// is created by [`HostQueue::pick`] (incrementing this counter as
     /// part of the selection path) and dropped when the spawned upload
@@ -77,10 +84,11 @@ impl HostList {
     }
 
     /// Sorts a list of items by their host's download score (descending).
-    /// Score is `throughput / (inflight_downloads + 1)`, lower failure_rate
-    /// wins first, and unsampled hosts get discovery priority. Used by the
-    /// download path so concurrent slab downloads spread initial picks
-    /// across less-busy hosts.
+    /// Score is `failure_rate` first (lower wins), then egress `rank`
+    /// ascending among equal failure rates (cheaper wins) -- no tiers,
+    /// no throughput term. Hosts with no `rank` data sort last among
+    /// otherwise-equal hosts. A too-slow cheap host is handled by the
+    /// download path's own race/hedge timeout, not by this static sort.
     ///
     /// Hosts this SDK has no address for are dropped rather than sorted to
     /// the back. Reading from one could only ever fail with
@@ -95,17 +103,12 @@ impl HostList {
         items.retain(|item| host_info.contains_key(f(item)));
         let score_for = |k: &PublicKey| -> Option<HostScore> {
             let metric = metrics.get(k)?;
-            let inflight = host_info
-                .get(k)
-                .map(|h| h.inflight_downloads.load(Ordering::Relaxed))
-                .unwrap_or(0);
-            Some(HostScore::new(metric, inflight))
+            let rank = host_info.get(k).and_then(|h| h.rank);
+            Some(HostScore::new(metric, rank))
         };
         // Use `sort_by_cached_key` so each item's score is computed exactly
-        // once. The inflight counter is an atomic that other tasks mutate
-        // concurrently — recomputing during the sort would let the same
-        // host's score change between comparisons, violating total order
-        // and crashing the sort.
+        // once; ties are broken by insertion order, which is fine since
+        // nothing here is time-varying the way the old inflight counter was.
         items.sort_by_cached_key(|b| std::cmp::Reverse(score_for(f(b))));
     }
 
@@ -138,6 +141,7 @@ impl HostList {
                 HostInfo {
                     addresses: host.addresses,
                     good_for_upload: host.good_for_upload,
+                    rank: host.rank,
                     inflight_uploads,
                     inflight_downloads,
                 },
@@ -629,15 +633,18 @@ impl HostQueue {
     }
 
     /// Picks the best host from the pool and atomically reserves an
-    /// inflight slot. Scoring matches [`HostScore`]: lower `failure_rate`
+    /// inflight slot. Scoring matches [`UploadScore`]: lower `failure_rate`
     /// wins, then unsampled hosts outrank sampled (discovery), then
-    /// `throughput / (inflight + 1)` among sampled. The winner is removed
-    /// from `available`; the returned [`InflightGuard`] must be held for
-    /// the duration of the upload RPC so concurrent pickers see the load.
+    /// `throughput / (inflight + 1)` among sampled. Unchanged by the
+    /// download-side price-ranking rework -- see [`UploadScore`]'s doc
+    /// comment for why it's a separate type from [`HostScore`]. The winner
+    /// is removed from `available`; the returned [`InflightGuard`] must be
+    /// held for the duration of the upload RPC so concurrent pickers see
+    /// the load.
     pub(crate) fn pick(&mut self) -> Option<(PublicKey, InflightGuard)> {
         let host_info = self.hosts.hosts.read().unwrap();
         let metrics = self.hosts.metrics.read().unwrap();
-        let mut best: Option<(usize, HostScore, Arc<AtomicUsize>)> = None;
+        let mut best: Option<(usize, UploadScore, Arc<AtomicUsize>)> = None;
         for (i, hk) in self.available.iter().enumerate() {
             let Some(info) = host_info.get(hk) else {
                 continue;
@@ -646,7 +653,7 @@ impl HostQueue {
                 continue;
             };
             let inflight = info.inflight_uploads.load(Ordering::Relaxed);
-            let score = HostScore::new(metric, inflight);
+            let score = UploadScore::new(metric, inflight);
             match &best {
                 None => best = Some((i, score, info.inflight_uploads.clone())),
                 Some((_, current, _)) if score > *current => {
@@ -704,6 +711,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 },
                 Host {
                     public_key: hk2,
@@ -712,6 +720,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: false, // not upload-eligible
+                    rank: None,
                 },
                 Host {
                     public_key: hk3,
@@ -720,6 +729,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 },
             ],
             true,
@@ -762,6 +772,7 @@ mod test {
                 latitude: 0.0,
                 longitude: 0.0,
                 good_for_upload: true,
+                rank: None,
             }],
             true,
         );
@@ -779,15 +790,16 @@ mod test {
     }
 
     #[sia_core_derive::cross_target_test]
-    fn test_host_score_orders_by_weighted_throughput() {
+    fn test_upload_score_orders_by_weighted_throughput() {
         // Same metric but different inflight: the less-loaded host wins.
+        // This is UploadScore, unaffected by the download-side rank rework.
         let metric = {
             let mut m = HostMetric::default();
             m.add_write_sample(Transfer::new(1_000_000, Duration::from_secs(1)));
             m
         };
-        let busy = HostScore::new(&metric, 4);
-        let idle = HostScore::new(&metric, 0);
+        let busy = UploadScore::new(&metric, 4);
+        let idle = UploadScore::new(&metric, 0);
         assert!(idle > busy, "less-loaded host should outrank busy host");
 
         // A 10x faster host beats an idle slow host even when it has some load.
@@ -796,8 +808,8 @@ mod test {
             m.add_write_sample(Transfer::new(10_000_000, Duration::from_secs(1)));
             m
         };
-        let fast_busy = HostScore::new(&fast_metric, 4);
-        let slow_idle = HostScore::new(&metric, 0);
+        let fast_busy = UploadScore::new(&fast_metric, 4);
+        let slow_idle = UploadScore::new(&metric, 0);
         assert!(
             fast_busy > slow_idle,
             "fast-but-busy should beat slow-and-idle when fast is >Nx faster",
@@ -811,8 +823,8 @@ mod test {
             }
             m
         };
-        let failing_score = HostScore::new(&failing, 0);
-        let healthy_score = HostScore::new(&metric, 0);
+        let failing_score = UploadScore::new(&failing, 0);
+        let healthy_score = UploadScore::new(&metric, 0);
         assert!(
             healthy_score > failing_score,
             "healthy host should outrank a failing fast host",
@@ -820,69 +832,92 @@ mod test {
     }
 
     #[sia_core_derive::cross_target_test]
-    fn test_prioritize_uses_download_inflight() {
-        // Two hosts with identical throughput samples; bumping one host's
-        // download inflight counter should push it down in the sorted
-        // order. Mirrors the upload-side `next_upload_host` behavior so
-        // concurrent slab downloads spread across less-busy hosts.
+    fn test_prioritize_orders_by_rank() {
+        // Two hosts with identical failure rates but different rank
+        // (egress price): prioritize() should put the cheaper one first,
+        // with no throughput/inflight term involved at all.
         let hosts_manager = Hosts::new(Client::mock());
-        let hk1 = random_pubkey();
-        let hk2 = random_pubkey();
+        let hk_cheap = random_pubkey();
+        let hk_expensive = random_pubkey();
         hosts_manager.update(
             vec![
                 Host {
-                    public_key: hk1,
+                    public_key: hk_cheap,
                     addresses: vec![],
                     country_code: String::new(),
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: Some(Currency::from(10u128)),
                 },
                 Host {
-                    public_key: hk2,
+                    public_key: hk_expensive,
                     addresses: vec![],
                     country_code: String::new(),
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: Some(Currency::from(1000u128)),
                 },
             ],
             true,
         );
-        // Sample both with the same throughput so the inflight counter is
-        // the only differentiator.
         hosts_manager
             .hosts
-            .add_read_sample(hk1, Transfer::new(1_000_000, Duration::from_secs(1)));
-        hosts_manager
-            .hosts
-            .add_read_sample(hk2, Transfer::new(1_000_000, Duration::from_secs(1)));
-
-        // With both idle, sort order is arbitrary among ties — assert the
-        // ranking switches when we add inflight to one of them.
-        let mut items = vec![hk1, hk2];
-        hosts_manager.hosts.prioritize(&mut items, |k| k);
-        let initial_first = items[0];
-        let initial_second = items[1];
-
-        // Bump inflight on whichever host happened to be first by holding
-        // three live guards on it.
-        let _guards: Vec<_> = (0..3)
-            .map(|_| {
-                hosts_manager
-                    .hosts
-                    .track_inflight_download(&initial_first)
-                    .unwrap()
-            })
-            .collect();
-
-        let mut items = vec![hk1, hk2];
-        hosts_manager.hosts.prioritize(&mut items, |k| k);
-        assert_eq!(
-            items[0], initial_second,
-            "host with higher download inflight should sort second",
+            .add_read_sample(hk_cheap, Transfer::new(1_000_000, Duration::from_secs(1)));
+        hosts_manager.hosts.add_read_sample(
+            hk_expensive,
+            Transfer::new(1_000_000, Duration::from_secs(1)),
         );
-        assert_eq!(items[1], initial_first);
+
+        let mut items = vec![hk_expensive, hk_cheap];
+        hosts_manager.hosts.prioritize(&mut items, |k| k);
+        assert_eq!(items[0], hk_cheap, "cheaper host should sort first");
+        assert_eq!(items[1], hk_expensive);
+    }
+
+    #[sia_core_derive::cross_target_test]
+    fn test_prioritize_sorts_missing_rank_last() {
+        // A host with no rank data (never scanned) sorts after a host
+        // with any rank at all, all else equal.
+        let hosts_manager = Hosts::new(Client::mock());
+        let hk_ranked = random_pubkey();
+        let hk_unranked = random_pubkey();
+        hosts_manager.update(
+            vec![
+                Host {
+                    public_key: hk_ranked,
+                    addresses: vec![],
+                    country_code: String::new(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    good_for_upload: true,
+                    rank: Some(Currency::from(1_000_000u128)),
+                },
+                Host {
+                    public_key: hk_unranked,
+                    addresses: vec![],
+                    country_code: String::new(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    good_for_upload: true,
+                    rank: None,
+                },
+            ],
+            true,
+        );
+        hosts_manager
+            .hosts
+            .add_read_sample(hk_ranked, Transfer::new(1_000_000, Duration::from_secs(1)));
+        hosts_manager.hosts.add_read_sample(
+            hk_unranked,
+            Transfer::new(1_000_000, Duration::from_secs(1)),
+        );
+
+        let mut items = vec![hk_unranked, hk_ranked];
+        hosts_manager.hosts.prioritize(&mut items, |k| k);
+        assert_eq!(items[0], hk_ranked, "ranked host should sort first");
+        assert_eq!(items[1], hk_unranked);
     }
 
     #[sia_core_derive::cross_target_test]
@@ -898,6 +933,7 @@ mod test {
                 latitude: 0.0,
                 longitude: 0.0,
                 good_for_upload: true,
+                rank: None,
             }],
             true,
         );

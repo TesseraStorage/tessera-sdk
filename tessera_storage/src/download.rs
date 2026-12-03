@@ -17,6 +17,7 @@ use crate::{
     ShardFailureKind, ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
     classify_rpc_error,
 };
+use sia_core::signing::PublicKey;
 use bytes::{Buf, Bytes};
 use log::debug;
 use sia_core::rhp4::SEGMENT_SIZE;
@@ -924,6 +925,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -985,6 +987,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1074,6 +1077,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1187,6 +1191,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1334,6 +1339,7 @@ mod test {
                 latitude: 0.0,
                 longitude: 0.0,
                 good_for_upload: true,
+                rank: None,
             })
             .collect();
         hosts.update(all_hosts.clone(), true);
@@ -1426,6 +1432,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1532,6 +1539,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1641,6 +1649,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1725,6 +1734,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -1836,6 +1846,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
@@ -2000,6 +2011,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
+                    rank: None,
                 })
                 .collect(),
             true,
