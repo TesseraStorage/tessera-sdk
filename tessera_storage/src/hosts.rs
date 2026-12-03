@@ -8,8 +8,8 @@ use log::debug;
 use serde::{Deserialize, Serialize};
 use sia_core::rhp4::{HostPrices, SECTOR_SIZE};
 use sia_core::signing::{PrivateKey, PublicKey};
+use sia_core::types::Hash256;
 use sia_core::types::v2::NetAddress;
-use sia_core::types::{Currency, Hash256};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -39,19 +39,21 @@ pub struct Host {
     pub longitude: f64,
     /// Whether the host is currently suitable for uploading data.
     pub good_for_upload: bool,
-    /// An opaque continuous ranking signal for ordering candidate hosts at
-    /// download time (lower is preferred). Sourced from indexd's additive
-    /// `rank` field on `GET /objects/:key/hosts` -- deliberately named and
-    /// shaped so nothing here identifies it as a price to callers. `None`
-    /// means the host has no ranking data yet (never scanned).
-    pub rank: Option<Currency>,
+    /// An opaque ranking for ordering candidate hosts at download time
+    /// (1 is preferred, equal ranks are ties). Computed server-side -- this
+    /// SDK only sorts by it and never derives it. Sourced from indexd's
+    /// additive optional `egressRank` field on `GET /objects/:key/hosts`
+    /// (the older `rank` spelling is still accepted). `None` means the host
+    /// has no rank yet and sorts after every ranked host.
+    #[serde(default, alias = "egressRank")]
+    pub rank: Option<u32>,
 }
 
 #[derive(Debug)]
 struct HostInfo {
     addresses: Vec<NetAddress>,
     good_for_upload: bool,
-    rank: Option<Currency>,
+    rank: Option<u32>,
     /// Number of upload RPCs currently in flight to this host. The guard
     /// is created by [`HostQueue::pick`] (incrementing this counter as
     /// part of the selection path) and dropped when the spawned upload
@@ -848,7 +850,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
-                    rank: Some(Currency::from(10u128)),
+                    rank: Some(10),
                 },
                 Host {
                     public_key: hk_expensive,
@@ -857,7 +859,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
-                    rank: Some(Currency::from(1000u128)),
+                    rank: Some(1000),
                 },
             ],
             true,
@@ -892,7 +894,7 @@ mod test {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
-                    rank: Some(Currency::from(1_000_000u128)),
+                    rank: Some(1_000_000),
                 },
                 Host {
                     public_key: hk_unranked,
@@ -940,5 +942,21 @@ mod test {
         let mut items = vec![unknown, known];
         hosts_manager.hosts.prioritize(&mut items, |k| k);
         assert_eq!(items, vec![known]);
+    }
+
+    #[test]
+    fn test_host_deserializes_egress_rank() {
+        let pk = "ed25519:0000000000000000000000000000000000000000000000000000000000000001";
+        let base = |extra: &str| {
+            format!(
+                r#"{{"publicKey":"{pk}","addresses":[],"countryCode":"US","latitude":0.0,"longitude":0.0,"goodForUpload":true{extra}}}"#
+            )
+        };
+        let ranked: Host = serde_json::from_str(&base(r#","egressRank":7"#)).unwrap();
+        assert_eq!(ranked.rank, Some(7));
+        let legacy: Host = serde_json::from_str(&base(r#","rank":9"#)).unwrap();
+        assert_eq!(legacy.rank, Some(9));
+        let none: Host = serde_json::from_str(&base("")).unwrap();
+        assert_eq!(none.rank, None, "an older indexd sends no rank at all");
     }
 }

@@ -1,8 +1,6 @@
 use std::fmt::Display;
 use std::ops::Deref;
 
-use sia_core::types::Currency;
-
 use crate::time::Duration;
 
 #[derive(Debug, Default, Clone)]
@@ -222,11 +220,11 @@ impl PartialOrd for UploadScore {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HostScore {
     failure_rate: i64,
-    rank: Option<Currency>,
+    rank: Option<u32>,
 }
 
 impl HostScore {
-    pub(super) fn new(metric: &HostMetric, rank: Option<Currency>) -> Self {
+    pub(super) fn new(metric: &HostMetric, rank: Option<u32>) -> Self {
         Self {
             failure_rate: metric.failure_rate.rate(),
             rank,
@@ -251,7 +249,7 @@ impl Ord for HostScore {
                 // No rank data sorts last.
                 (None, Some(_)) => std::cmp::Ordering::Less,
                 (Some(_), None) => std::cmp::Ordering::Greater,
-                // Lower rank (cheaper) wins -- invert for max-comparison.
+                // Lower rank (cheaper+faster, per the server) wins -- invert for max-comparison.
                 (Some(a), Some(b)) => b.cmp(&a),
             },
             ord => ord,
@@ -514,15 +512,15 @@ mod test {
         assert_eq!(unranked_a.cmp(&unranked_b), std::cmp::Ordering::Equal);
 
         // A host with rank data outranks one without (missing sorts last).
-        let ranked = HostScore::new(&HostMetric::default(), Some(Currency::from(100u128)));
+        let ranked = HostScore::new(&HostMetric::default(), Some(100));
         assert!(
             ranked > unranked_a,
             "ranked host should outrank unranked (missing data sorts last)",
         );
 
         // Among ranked hosts, cheaper (lower rank) wins.
-        let cheap = HostScore::new(&HostMetric::default(), Some(Currency::from(10u128)));
-        let expensive = HostScore::new(&HostMetric::default(), Some(Currency::from(1000u128)));
+        let cheap = HostScore::new(&HostMetric::default(), Some(10));
+        let expensive = HostScore::new(&HostMetric::default(), Some(1000));
         assert!(cheap > expensive, "cheaper host should outrank pricier one");
 
         // Failure rate trumps rank: a failing cheap host loses to a healthy
@@ -532,7 +530,7 @@ mod test {
             m.add_failure();
             m
         };
-        let failing_cheap = HostScore::new(&failing_cheap_metric, Some(Currency::from(10u128)));
+        let failing_cheap = HostScore::new(&failing_cheap_metric, Some(10));
         assert!(
             expensive > failing_cheap,
             "failure rate should trump rank ordering",

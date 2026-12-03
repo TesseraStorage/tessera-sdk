@@ -378,7 +378,10 @@ impl SlabRecovery<AwaitingRecovery> {
             );
         }
         let mut recovered_shards: usize = 0;
-        let mut eligible = seq < popped_rx.borrow_and_update().saturating_add(self.race_window);
+        let mut eligible = seq
+            < popped_rx
+                .borrow_and_update()
+                .saturating_add(self.race_window);
         let mut last_event = Instant::now();
 
         loop {
@@ -942,7 +945,9 @@ impl Download {
             race_window: options.race_window.unwrap_or(RACE_WINDOW),
             race_factor: options.race_factor.unwrap_or(RACE_FACTOR),
             overprovision_factor: options.overprovision_factor.unwrap_or(1.5),
-            read_timeout: options.shard_read_timeout.unwrap_or(Duration::from_secs(60)),
+            read_timeout: options
+                .shard_read_timeout
+                .unwrap_or(Duration::from_secs(60)),
             completion: None,
         };
         download.refill();
