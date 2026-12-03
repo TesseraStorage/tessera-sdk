@@ -1241,7 +1241,7 @@ mod tests {
                     latitude: 0.0,
                     longitude: 0.0,
                     good_for_upload: true,
-            rank: None,
+                    rank: None,
                 })
                 .collect(),
             true,

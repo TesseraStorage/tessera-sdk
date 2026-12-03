@@ -17,7 +17,6 @@ use crate::{
     ShardFailureKind, ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
     classify_rpc_error,
 };
-use sia_core::signing::PublicKey;
 use bytes::{Buf, Bytes};
 use log::debug;
 use sia_core::rhp4::SEGMENT_SIZE;

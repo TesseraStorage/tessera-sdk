@@ -175,7 +175,7 @@ impl Client {
                         latitude: h.latitude,
                         longitude: h.longitude,
                         good_for_upload: h.good_for_upload,
-                rank: h.rank,
+                        rank: h.rank,
                     });
                 }
             }
