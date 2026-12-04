@@ -14,13 +14,13 @@ use crate::slabs::SlabVersion::{V0, V1};
 use crate::time::{Duration, Elapsed, Instant, sleep};
 use crate::{
     AppKey, DownloadOptions, Hash256, Object, Sector, ShardFailure, ShardFailureCallback,
-    ShardFailureKind, ShardProgress, ShardProgressCallback, Slab, SlabFailure,
-    SlabFailureCallback, classify_rpc_error,
+    ShardFailureKind, ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
+    classify_rpc_error,
 };
-use sia_core::signing::PublicKey;
 use bytes::{Buf, Bytes};
 use log::debug;
 use sia_core::rhp4::SEGMENT_SIZE;
+use sia_core::signing::PublicKey;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -2045,7 +2045,10 @@ mod test {
 
         let failures = failures.lock().unwrap();
         for broke_host in &broke_hosts {
-            let count = failures.iter().filter(|f| f.host_key == *broke_host).count();
+            let count = failures
+                .iter()
+                .filter(|f| f.host_key == *broke_host)
+                .count();
             assert_eq!(
                 count, 1,
                 "host {broke_host} is broke for the whole slab and should be reported \
