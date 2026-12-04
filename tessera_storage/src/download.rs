@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
 use crate::congestion::InflightController;
@@ -14,12 +14,13 @@ use crate::slabs::SlabVersion::{V0, V1};
 use crate::time::{Duration, Elapsed, Instant, sleep};
 use crate::{
     AppKey, DownloadOptions, Hash256, Object, Sector, ShardFailure, ShardFailureCallback,
-    ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
+    ShardFailureKind, ShardProgress, ShardProgressCallback, Slab, SlabFailure, SlabFailureCallback,
     classify_rpc_error,
 };
 use bytes::{Buf, Bytes};
 use log::debug;
 use sia_core::rhp4::SEGMENT_SIZE;
+use sia_core::signing::PublicKey;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -96,6 +97,17 @@ fn default_chunks_in_memory() -> usize {
     32
 }
 
+/// Hosts a slab's own chunks have already seen refuse for lack of funds,
+/// keyed by slab index. A host can only ever hold one shard of a given
+/// slab, so once it refuses that shard it has no further role in that
+/// slab -- there is nothing else for it to be asked for. Shared (not a
+/// per-chunk snapshot) so that every chunk of the same slab, including
+/// ones already in flight when a sibling chunk's refusal lands, sees the
+/// exclusion as soon as it's recorded. Scoped per slab index, not global
+/// or sticky across the whole download: RHP4 funding cycles can top a
+/// host's account back up, so the next slab gives it a clean slate.
+pub(crate) type FundsExcluded = Arc<Mutex<HashMap<usize, HashSet<PublicKey>>>>;
+
 struct AwaitingRecovery {
     /// The sectors to download for this slab, paired with their inflight guards
     /// if they were reserved by `SlabRecovery::new`. Guards are held for the
@@ -113,6 +125,8 @@ struct AwaitingRecovery {
     /// subscribes to it; holding a sender keeps the channel open so the
     /// `changed` arm cannot fail.
     popped: watch::Sender<usize>,
+    /// Shared with the rest of the download; see [`FundsExcluded`].
+    funds_excluded: FundsExcluded,
 }
 
 struct ShardsRecovered {
@@ -155,6 +169,7 @@ impl SlabRecovery<AwaitingRecovery> {
         slab: ChunkSlab,
         seq: usize,
         popped: watch::Sender<usize>,
+        funds_excluded: FundsExcluded,
     ) -> Result<Self, DownloadError> {
         if slab.slab.min_shards == 0 {
             return Err(DownloadError::InvalidSlab(
@@ -169,11 +184,25 @@ impl SlabRecovery<AwaitingRecovery> {
         }
 
         let total_shards = slab.slab.sectors.len();
+        // Drop any host this slab's own chunks have already seen refuse for
+        // lack of funds -- it holds exactly one shard of this slab, and it
+        // just told us it can't serve it, so there's nothing else to ask it
+        // for. A snapshot taken now is enough here: `recover_shards` itself
+        // re-checks the shared set live every time it reaches for another
+        // candidate, which is what actually matters for chunks of this slab
+        // already in flight.
+        let already_excluded = funds_excluded
+            .lock()
+            .unwrap()
+            .get(&slab.index)
+            .cloned()
+            .unwrap_or_default();
         let mut sectors = slab
             .slab
             .sectors
             .iter()
             .enumerate()
+            .filter(|(_, sector)| !already_excluded.contains(&sector.host_key))
             .map(|(i, sector)| SectorTask {
                 sector: sector.clone(),
                 shard_index: i,
@@ -221,6 +250,7 @@ impl SlabRecovery<AwaitingRecovery> {
                 total_shards,
                 seq,
                 popped,
+                funds_excluded,
             },
         })
     }
@@ -360,7 +390,31 @@ impl SlabRecovery<AwaitingRecovery> {
                             }
                         },
                         Err(failure) => {
-                            if let Some(cb) = &shard_failed {
+                            // The host holds exactly one shard of this slab. Record it
+                            // as excluded the first time it refuses for lack of funds,
+                            // so future chunks of this slab stop asking it (best
+                            // effort -- chunks already racing it when this lands still
+                            // get a reply, but no new ones will be sent to it after).
+                            //
+                            // `insert` returns true only the first time this (slab,
+                            // host) pair is recorded, atomically under the shared
+                            // lock -- so no matter how many duplicate refusals arrive
+                            // (including several in flight concurrently when this
+                            // lands), exactly one of them wins that race and reports
+                            // a single shard failure. The rest are the same shard
+                            // failing again, not a new one, and are suppressed here
+                            // rather than left for a report to de-duplicate later.
+                            let is_new_failure = if failure.kind == ShardFailureKind::OutOfFunds {
+                                self.state.funds_excluded
+                                    .lock()
+                                    .unwrap()
+                                    .entry(self.slab_index)
+                                    .or_default()
+                                    .insert(failure.host_key)
+                            } else {
+                                true
+                            };
+                            if is_new_failure && let Some(cb) = &shard_failed {
                                 cb(failure.clone());
                             }
                             if recovered_shards + shard_tasks.len() + sectors.len() < min_shards {
@@ -376,10 +430,11 @@ impl SlabRecovery<AwaitingRecovery> {
                 _ = sleep((last_event + race_timeout).saturating_duration_since(Instant::now())), if eligible && !sectors.is_empty() => {
                     let elapsed = last_event.elapsed();
                     last_event = Instant::now();
-                    let (task, _) = sectors.pop_front().expect("sectors should not be empty");
-                    let inflight = self.client.reserve_inflight_download(&task.sector.host_key);
-                    debug!("chunk {seq} racing slow host with {} after {:?}", task.sector.host_key, elapsed);
-                    join_set_spawn!(&mut shard_tasks, self.recover_shard(task, inflight, shard_offset, shard_length));
+                    if let Some((task, _)) = sectors.pop_front() {
+                        let inflight = self.client.reserve_inflight_download(&task.sector.host_key);
+                        debug!("chunk {seq} racing slow host with {} after {:?}", task.sector.host_key, elapsed);
+                        join_set_spawn!(&mut shard_tasks, self.recover_shard(task, inflight, shard_offset, shard_length));
+                    }
                 },
                 _ = popped_rx.wait_for(|popped| seq < popped.saturating_add(RACE_WINDOW)), if !eligible => {
                     eligible = true;
@@ -546,6 +601,9 @@ pub struct Download {
     shard_failed: Option<ShardFailureCallback>,
     continue_on_slab_failure: bool,
     slab_failed: Option<SlabFailureCallback>,
+    /// See [`FundsExcluded`]. Owned here so it lives for the whole
+    /// download and is shared into every `SlabRecovery` it spawns.
+    funds_excluded: FundsExcluded,
 
     // Set by `notify_on_complete` when an agent hook is attached.
     pub(crate) completion: Option<Completion>,
@@ -691,6 +749,7 @@ impl Download {
             chunk_slab,
             seq,
             self.popped.clone(),
+            self.funds_excluded.clone(),
         );
         self.queue
             .push_back(AbortOnDropHandle::new(maybe_spawn!(async move {
@@ -821,6 +880,7 @@ impl Download {
             shard_failed: options.shard_failed,
             continue_on_slab_failure: options.continue_on_slab_failure,
             slab_failed: options.slab_failed,
+            funds_excluded: Arc::new(Mutex::new(HashMap::new())),
             completion: None,
         };
         download.refill();
@@ -1181,6 +1241,7 @@ mod test {
                 },
                 0,
                 watch::channel(0).0,
+                Arc::new(Mutex::new(HashMap::new())),
             )
             .unwrap()
             .recover_shards(None, None)
@@ -1242,6 +1303,7 @@ mod test {
             },
             0,
             watch::channel(0).0,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .err()
         .expect("unreachable hosts should fail before any read");
@@ -1326,6 +1388,7 @@ mod test {
             },
             0,
             watch::channel(0).0,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1828,6 +1891,7 @@ mod test {
             racing_chunk(&slab),
             RACE_WINDOW, // first chunk outside the window
             watch::channel(0).0,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1856,6 +1920,7 @@ mod test {
             racing_chunk(&slab),
             0,
             watch::channel(0).0,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1893,6 +1958,7 @@ mod test {
             racing_chunk(&slab),
             RACE_WINDOW,
             popped_tx,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .unwrap()
         .recover_shards(None, None)
@@ -1902,6 +1968,98 @@ mod test {
         assert!(
             elapsed >= Duration::from_millis(190) && elapsed < Duration::from_millis(1200),
             "racing should begin once the chunk enters the window: {elapsed:?}"
+        );
+    }
+
+    /// A single slab at full `optimal_data_size` streams as ~40 growing
+    /// sub-chunks (32KiB doubling up to 1MiB). A host that is out of funds
+    /// holds exactly one shard of the slab and stays out of funds for the
+    /// slab's whole lifetime, so every one of those ~40 sub-chunks asks it
+    /// again unless something stops that. This is the real-world case that
+    /// inflated a funding probe's refusal count 40x: the same (slab, host)
+    /// pair reported as 40 separate failures instead of one. The download
+    /// itself must still succeed (comfortably enough healthy hosts), and
+    /// the callback must fire exactly once per broke host despite the many
+    /// sub-chunks.
+    #[sia_core_derive::cross_target_test]
+    async fn test_shard_failed_callback_deduplicates_within_a_slab() {
+        let upload_options = UploadOptions::default();
+        let optimal_data_size = upload_options.optimal_data_size();
+
+        let transport = mock::Client::new();
+        let hosts = Hosts::new(Client::Mock(transport.clone()));
+        hosts.update(
+            (0..60)
+                .map(|_| Host {
+                    public_key: PrivateKey::from_seed(&rand::random()).public_key(),
+                    addresses: vec![NetAddress {
+                        protocol: sia_core::types::v2::Protocol::QUIC,
+                        address: "localhost:1234".to_string(),
+                    }],
+                    country_code: "US".to_string(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    good_for_upload: true,
+                })
+                .collect(),
+            true,
+        );
+        let mut data = BytesMut::zeroed(optimal_data_size);
+        rand::rng().fill_bytes(&mut data);
+        let data = data.freeze();
+        let app_key = Arc::new(AppKey::import(rand::random()));
+
+        let obj = upload_object(
+            hosts.clone(),
+            app_key.clone(),
+            Object::default(),
+            Cursor::new(data.clone()),
+            upload_options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj.slabs().len(), 1, "expected a single slab for this test");
+
+        // Only 2 of 30 sector hosts are broke -- 28 remain, comfortably
+        // above min_shards (10), so the download must succeed.
+        let broke_hosts: Vec<_> = obj.slabs()[0]
+            .sectors
+            .iter()
+            .take(2)
+            .map(|s| s.host_key)
+            .collect();
+        transport.set_failing_read_hosts(broke_hosts.iter().copied());
+
+        let failures: Arc<std::sync::Mutex<Vec<ShardFailure>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failures_clone = failures.clone();
+        let opts = DownloadOptions::default().on_shard_failed(move |f: ShardFailure| {
+            failures_clone.lock().unwrap().push(f);
+        });
+
+        let mut discard = Vec::new();
+        let mut download = Download::new(&obj, hosts, app_key, opts).unwrap();
+        tokio::io::copy(&mut download, &mut discard)
+            .await
+            .expect("28 of 30 healthy hosts must be enough to complete the download");
+
+        let failures = failures.lock().unwrap();
+        for broke_host in &broke_hosts {
+            let count = failures
+                .iter()
+                .filter(|f| f.host_key == *broke_host)
+                .count();
+            assert_eq!(
+                count, 1,
+                "host {broke_host} is broke for the whole slab and should be reported \
+                 exactly once, regardless of how many of the slab's ~40 sub-chunks \
+                 re-ask it; got {count}"
+            );
+        }
+        assert_eq!(
+            failures.len(),
+            broke_hosts.len(),
+            "no failures beyond the two broke hosts were expected"
         );
     }
 }
