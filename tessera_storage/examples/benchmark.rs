@@ -130,6 +130,45 @@ enum Command {
         /// come back as zero bytes, not real data.
         #[arg(long)]
         continue_on_slab_failure: bool,
+
+        /// Starting number of concurrent in-flight shard reads per slab
+        /// recovery, before the adaptive controller adjusts it. SDK
+        /// default: 8.
+        #[arg(long)]
+        initial_inflight: Option<usize>,
+
+        /// Floor the adaptive inflight controller will not go below.
+        /// SDK default: 1.
+        #[arg(long)]
+        min_inflight: Option<usize>,
+
+        /// How many chunks ahead of the read head are allowed to start
+        /// racing a slow host's response. SDK default: 3.
+        #[arg(long)]
+        race_window: Option<usize>,
+
+        /// Multiplier on the estimated read time before a chunk starts
+        /// racing a slow host with a second request. SDK default: 1.5.
+        #[arg(long)]
+        race_factor: Option<f64>,
+
+        /// How many extra candidate shards (beyond min_shards) a slab
+        /// recovery starts downloading up front, as a multiplier on
+        /// min_shards. SDK default: 1.5.
+        #[arg(long)]
+        overprovision_factor: Option<f64>,
+
+        /// Per-shard-read RPC timeout, in seconds. SDK default: 60.
+        #[arg(long)]
+        shard_read_timeout_secs: Option<u64>,
+
+        /// Initial per-chunk size in bytes. SDK default: 32768 (32 KiB).
+        #[arg(long)]
+        initial_chunk_size: Option<usize>,
+
+        /// Upper bound per-chunk size in bytes. SDK default: 1048576 (1 MiB).
+        #[arg(long)]
+        max_chunk_size: Option<usize>,
     },
     /// List configured profiles.
     Profiles,
@@ -1841,12 +1880,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
             output,
             shard_failures_report,
             continue_on_slab_failure,
+            initial_inflight,
+            min_inflight,
+            race_window,
+            race_factor,
+            overprovision_factor,
+            shard_read_timeout_secs,
+            initial_chunk_size,
+            max_chunk_size,
         } => {
             let sdk = connect(&cli.profile).await?;
             let object_key = Hash256::from_str(object_key.trim())
                 .map_err(|e| format!("invalid --object-key: {e}"))?;
             let download_options = DownloadOptions {
                 max_buffered_chunks: download_max_buffered_chunks,
+                initial_inflight,
+                min_inflight,
+                race_window,
+                race_factor,
+                overprovision_factor,
+                shard_read_timeout: shard_read_timeout_secs.map(Duration::from_secs),
+                initial_chunk_size,
+                max_chunk_size,
                 ..Default::default()
             };
             download_only(

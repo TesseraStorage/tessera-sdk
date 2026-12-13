@@ -407,6 +407,9 @@ impl TryInto<tessera_storage::Host> for Host {
             latitude: self.latitude,
             longitude: self.longitude,
             good_for_upload: self.good_for_upload,
+            // Server-side ranking only arrives via the indexd host map; the
+            // FFI host shape carries none, so it sorts after ranked hosts.
+            rank: None,
         })
     }
 }
