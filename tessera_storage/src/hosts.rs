@@ -42,10 +42,10 @@ pub struct Host {
     /// An opaque ranking for ordering candidate hosts at download time
     /// (1 is preferred, equal ranks are ties). Computed server-side -- this
     /// SDK only sorts by it and never derives it. Sourced from indexd's
-    /// additive optional `egressRank` field on `GET /objects/:key/hosts`
-    /// (the older `rank` spelling is still accepted). `None` means the host
-    /// has no rank yet and sorts after every ranked host.
-    #[serde(default, alias = "egressRank")]
+    /// additive optional `r1` field on `GET /objects/:key/hosts` (the
+    /// earlier `rank`/`egressRank` spellings are still accepted). `None`
+    /// means the host has no rank yet and sorts after every ranked host.
+    #[serde(default, rename = "r1", alias = "rank", alias = "egressRank")]
     pub rank: Option<u32>,
 }
 
@@ -952,11 +952,20 @@ mod test {
                 r#"{{"publicKey":"{pk}","addresses":[],"countryCode":"US","latitude":0.0,"longitude":0.0,"goodForUpload":true{extra}}}"#
             )
         };
-        let ranked: Host = serde_json::from_str(&base(r#","egressRank":7"#)).unwrap();
-        assert_eq!(ranked.rank, Some(7));
+        // The live wire name: indexd's object-host map publishes the egress
+        // rank as `r1` (hosts.HostInfo.R1, `json:"r1,omitempty"`).
+        let live: Host = serde_json::from_str(&base(r#","r1":7"#)).unwrap();
+        assert_eq!(live.rank, Some(7));
+        // Spellings from earlier drafts of this work are still accepted.
+        let egress_rank: Host = serde_json::from_str(&base(r#","egressRank":8"#)).unwrap();
+        assert_eq!(egress_rank.rank, Some(8));
         let legacy: Host = serde_json::from_str(&base(r#","rank":9"#)).unwrap();
         assert_eq!(legacy.rank, Some(9));
         let none: Host = serde_json::from_str(&base("")).unwrap();
         assert_eq!(none.rank, None, "an older indexd sends no rank at all");
+        // Round-trip: what this crate hands back (mocks, cached maps) uses the
+        // same wire name indexd uses.
+        let json = serde_json::to_string(&live).unwrap();
+        assert!(json.contains(r#""r1":7"#), "serialized as {json}");
     }
 }
