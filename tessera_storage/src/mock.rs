@@ -40,6 +40,7 @@ impl MockNetwork {
                 latitude: 0.0,
                 longitude: 0.0,
                 good_for_upload: true,
+                rank: None,
             })
             .collect();
         let keys = hosts.iter().map(|h| h.public_key).collect();
