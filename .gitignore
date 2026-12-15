@@ -8,3 +8,6 @@ tessera_storage_napi/examples/index.d.ts
 tessera_storage_napi/examples/*.node
 # internal agent notes -- never published
 AGENTS.md
+
+# internal notes/reports -- not product docs
+REPORT-*.md
