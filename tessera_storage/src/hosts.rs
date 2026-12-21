@@ -24,7 +24,7 @@ mod metrics;
 /// Represents a host in the Sia network. The
 /// addresses can be used to connect to the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "HostWire")]
 /// A storage host on the Sia network.
 pub struct Host {
     /// The host's public key.
@@ -45,8 +45,43 @@ pub struct Host {
     /// additive optional `r1` field on `GET /objects/:key/hosts` (the
     /// earlier `rank`/`egressRank` spellings are still accepted). `None`
     /// means the host has no rank yet and sorts after every ranked host.
-    #[serde(default, rename = "r1", alias = "rank", alias = "egressRank")]
+    #[serde(rename = "r1")]
     pub rank: Option<u32>,
+}
+
+/// Wire form of [`Host`]. Production indexd may emit more than one of
+/// `r1`, `egressRank`, and `rank` on the same object; serde aliases would
+/// reject that as a duplicate field, so each spelling is its own field
+/// and combined with precedence `r1` > `egressRank` > `rank`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostWire {
+    public_key: PublicKey,
+    addresses: Vec<NetAddress>,
+    country_code: String,
+    latitude: f64,
+    longitude: f64,
+    good_for_upload: bool,
+    #[serde(default, rename = "r1")]
+    r1: Option<u32>,
+    #[serde(default, rename = "egressRank")]
+    egress_rank: Option<u32>,
+    #[serde(default)]
+    rank: Option<u32>,
+}
+
+impl From<HostWire> for Host {
+    fn from(wire: HostWire) -> Self {
+        Self {
+            public_key: wire.public_key,
+            addresses: wire.addresses,
+            country_code: wire.country_code,
+            latitude: wire.latitude,
+            longitude: wire.longitude,
+            good_for_upload: wire.good_for_upload,
+            rank: wire.r1.or(wire.egress_rank).or(wire.rank),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -963,6 +998,26 @@ mod test {
         assert_eq!(legacy.rank, Some(9));
         let none: Host = serde_json::from_str(&base("")).unwrap();
         assert_eq!(none.rank, None, "an older indexd sends no rank at all");
+        // Production indexd can emit more than one spelling on the same host
+        // object. serde aliases treat those as one field and reject the
+        // payload with `duplicate field r1`; accept them with precedence
+        // r1 > egressRank > rank.
+        let r1_and_egress: Host = serde_json::from_str(&base(r#","r1":7,"egressRank":8"#)).unwrap();
+        assert_eq!(r1_and_egress.rank, Some(7), "r1 wins over egressRank");
+        let all_three: Host =
+            serde_json::from_str(&base(r#","r1":7,"rank":9,"egressRank":8"#)).unwrap();
+        assert_eq!(
+            all_three.rank,
+            Some(7),
+            "r1 wins when all three keys are present"
+        );
+        let egress_and_rank: Host =
+            serde_json::from_str(&base(r#","egressRank":8,"rank":9"#)).unwrap();
+        assert_eq!(
+            egress_and_rank.rank,
+            Some(8),
+            "egressRank wins over rank when r1 is absent"
+        );
         // Round-trip: what this crate hands back (mocks, cached maps) uses the
         // same wire name indexd uses.
         let json = serde_json::to_string(&live).unwrap();
