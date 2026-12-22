@@ -291,7 +291,10 @@ impl Client {
     /// Retrieves the current host map for one object: unique host public
     /// keys drawn from its slabs, with host info attached where known.
     ///
-    /// Backs `Sdk::download`. Calls `GET /objects/:key/hosts`.
+    /// Backs `Sdk::download`. Calls `GET /objects/:key/hosts`. That response
+    /// carries an advisory freshness deadline (`Cache-Control`/`Expires`):
+    /// reads made while it is fresh find the mapped hosts topped up,
+    /// older maps still work.
     pub(crate) async fn object_hosts(
         &self,
         app_key: &PrivateKey,
