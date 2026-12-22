@@ -352,6 +352,13 @@ impl Sdk {
     /// implements [tokio::io::AsyncRead] — pipe it into any writer with
     /// [tokio::io::copy] or read chunks directly. In-flight chunk recovery is
     /// cancelled when the handle is dropped.
+    ///
+    /// The download fetches the object's host map once, up front. That map
+    /// response carries a freshness deadline — `Cache-Control: private,
+    /// max-age=<seconds>` and `Expires` — and is worth keeping for up to that
+    /// long: a read made while the map is fresh finds its hosts topped up for
+    /// it, while a read with an older map still works but loses that head
+    /// start. The map is not cached by this call; every `download` asks again.
     pub async fn download(
         &self,
         object: &Object,
